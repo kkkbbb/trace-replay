@@ -313,6 +313,7 @@ impl Server {
                 get_info: None,
                 get_trace_position: None,
                 get_upcoming_instructions: None,
+                run_to: None,
             },
         }
     }
@@ -327,20 +328,20 @@ impl Server {
                 emu.load_so(&r.path, r.base_addr)?;
                 self.so_base = r.base_addr;
                 self.so_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::SetupStack => {
                 let r = req.setup_stack.ok_or_else(|| anyhow!("Missing setup_stack"))?;
                 let emu = self.ensure_emu()?;
                 emu.setup_stack(r.stack_base, r.stack_size)?;
                 self.stack_setup = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::Emulate => {
                 let r = req.emulate.ok_or_else(|| anyhow!("Missing emulate"))?;
                 let emu = self.ensure_emu()?;
                 emu.emulate(r.entry, r.end, r.timeout, r.count as usize)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::ReadReg => {
                 let r = req.read_reg.ok_or_else(|| anyhow!("Missing read_reg"))?;
@@ -357,6 +358,7 @@ impl Server {
                     get_info: None,
                     get_trace_position: None,
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::WriteReg => {
@@ -364,7 +366,7 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 let reg = reg_from_id(r.reg_id)?;
                 emu.set_reg(reg, r.value)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::ReadMem => {
                 let r = req.read_mem.ok_or_else(|| anyhow!("Missing read_mem"))?;
@@ -381,19 +383,20 @@ impl Server {
                     get_info: None,
                     get_trace_position: None,
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::WriteMem => {
                 let r = req.write_mem.ok_or_else(|| anyhow!("Missing write_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.mem_write(r.addr, &r.data)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::MapMem => {
                 let r = req.map_mem.ok_or_else(|| anyhow!("Missing map_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.map_memory(r.addr, r.size as usize, prot_from_u32(r.perm))?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::Step => {
                 let _r = req.step.ok_or_else(|| anyhow!("Missing step"))?;
@@ -410,6 +413,7 @@ impl Server {
                     get_info: None,
                     get_trace_position: None,
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::LoadTrace => {
@@ -420,7 +424,7 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 emu.setup_mem_replay(replay)?;
                 self.trace_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::MemMaps => {
                 let emu = self.ensure_emu()?;
@@ -446,6 +450,7 @@ impl Server {
                     get_info: None,
                     get_trace_position: None,
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::GetInfo => {
@@ -465,12 +470,13 @@ impl Server {
                     }),
                     get_trace_position: None,
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::EnableAutoMap => {
                 let emu = self.ensure_emu()?;
                 emu.setup_unmapped_write_handler()?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::LoadExternalReturns => {
                 let r = req.load_external_returns.ok_or_else(|| anyhow!("Missing load_external_returns"))?;
@@ -480,7 +486,7 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 emu.setup_external_returns_handler(ext_returns)?;
                 self.ext_returns_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::Reset => {
                 // Reset emulator state
@@ -500,7 +506,7 @@ impl Server {
                 // Reapply startup configuration
                 self.apply_startup_config()?;
                 println!("[+] Server reset complete");
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::LoadInstructionTrace => {
                 let r = req.load_instruction_trace.ok_or_else(|| anyhow!("Missing load_instruction_trace"))?;
@@ -514,7 +520,7 @@ impl Server {
 
                 self.instruction_trace_loaded = true;
                 println!("[+] Instruction trace loaded: {}", r.path);
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
             }
             Command::GetTracePosition => {
                 // First get the current PC from emulator
@@ -544,6 +550,7 @@ impl Server {
                         matched,
                     }),
                     get_upcoming_instructions: None,
+                    run_to: None,
                 })
             }
             Command::GetUpcomingInstructions => {
@@ -567,6 +574,50 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: Some(GetUpcomingInstructionsResponse {
                         addresses,
+                    }),
+                    run_to: None,
+                })
+            }
+            Command::RunTo => {
+                let r = req.run_to.ok_or_else(|| anyhow!("Missing run_to"))?;
+                let emu = self.ensure_emu()?;
+                let target = r.target_addr;
+                let max_steps = r.max_steps as usize;
+
+                let start_pc = emu.get_reg(RegisterARM64::PC)?;
+                println!("[*] RunTo: 0x{:X} -> 0x{:X}, max_steps={}", start_pc, target, max_steps);
+
+                let (final_pc, steps, error_msg) = match emu.emulate_to(target, max_steps) {
+                    Ok((pc, s)) => (pc, s, String::new()),
+                    Err(e) => {
+                        let pc = emu.get_reg(RegisterARM64::PC).unwrap_or(start_pc);
+                        (pc, 0, e.to_string())
+                    }
+                };
+
+                let reached = final_pc == target;
+                if reached {
+                    println!("[+] RunTo reached target 0x{:X} after {} times", target, steps);
+                } else if error_msg.is_empty() {
+                    println!("[*] RunTo stopped at 0x{:X} after {} times", final_pc, steps);
+                } else {
+                    println!("[-] RunTo error: {}", error_msg);
+                }
+
+                Ok(Response {
+                    success: error_msg.is_empty(),
+                    error: error_msg,
+                    read_reg: None,
+                    read_mem: None,
+                    step: None,
+                    mem_maps: None,
+                    get_info: None,
+                    get_trace_position: None,
+                    get_upcoming_instructions: None,
+                    run_to: Some(RunToResponse {
+                        final_pc,
+                        steps_executed: steps,
+                        reached_target: reached,
                     }),
                 })
             }

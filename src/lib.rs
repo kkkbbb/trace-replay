@@ -144,6 +144,38 @@ impl<'a> Emulator<'a> {
             .map_err(|e| anyhow!("Failed to read PC: {:?}", e))
     }
 
+    /// 执行到目标地址，忽略 hook 引起的错误（如 external call）
+    /// 返回 (final_pc, steps_executed)
+    pub fn emulate_to(&mut self, target: u64, max_count: usize) -> Result<(u64, u64)> {
+        let max = if max_count == 0 { usize::MAX } else { max_count };
+        let mut count: u64 = 0;
+
+        loop {
+            let pc = self.uc.reg_read(RegisterARM64::PC)
+                .map_err(|e| anyhow!("Failed to read PC: {:?}", e))?;
+
+            if pc == target {
+                return Ok((pc, count));
+            }
+
+            if count >= max as u64 {
+                return Ok((pc, count));
+            }
+
+            // 像 step() 一样忽略错误
+            let _ = self.uc.emu_start(pc, target, 0, 1);
+            count += 1;
+
+            let new_pc = self.uc.reg_read(RegisterARM64::PC)
+                .map_err(|e| anyhow!("Failed to read PC: {:?}", e))?;
+
+            // 检测 stuck
+            if new_pc == pc {
+                return Err(anyhow!("PC stuck at 0x{:X}", pc));
+            }
+        }
+    }
+
     pub fn add_code_hook<F>(&mut self, begin: u64, end: u64, callback: F) -> Result<()>
     where
         F: FnMut(&mut Unicorn<'_, ()>, u64, u32) + 'a,
@@ -298,39 +330,6 @@ impl<'a> Emulator<'a> {
             }
             println!("[+] Mapped 0x{:x} - 0x{:x} (RW)", aligned_addr, aligned_addr + 0x1000);
 
-            // 做trace匹配写入（与MEM_READ相同逻辑）
-            // let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
-            // let mut replay = replay_unmapped.borrow_mut();
-            //
-            // match replay.try_match(pc, addr, size as u32) {
-            //     Some(access) => {
-            //         let bytes = match access.size {
-            //             1 => (access.value as u8).to_le_bytes().to_vec(),
-            //             2 => (access.value as u16).to_le_bytes().to_vec(),
-            //             4 => (access.value as u32).to_le_bytes().to_vec(),
-            //             8 => access.value.to_le_bytes().to_vec(),
-            //             _ => {
-            //                 eprintln!("[FATAL] Invalid access size: {}", access.size);
-            //                 uc.emu_stop().ok();
-            //                 return false;
-            //             }
-            //         };
-            //         let _ = uc.mem_write(addr, &bytes);
-            //     }
-            //     None => {
-            //         if let Some(expected) = replay.peek() {
-            //             eprintln!("[FATAL] Trace mismatch at PC=0x{:x}", pc);
-            //             eprintln!("  Expected: inst=0x{:x} addr=0x{:x} size={}",
-            //                 expected.inst_addr, expected.access_addr, expected.size);
-            //             eprintln!("  Got:      inst=0x{:x} addr=0x{:x} size={}",
-            //                 pc, addr, size);
-            //         } else {
-            //             eprintln!("[FATAL] Trace exhausted at PC=0x{:x} addr=0x{:x}", pc, addr);
-            //         }
-            //         uc.emu_stop().ok();
-            //         return false;
-            //     }
-            // }
             true
         }).map_err(|e| anyhow!("Failed to add unmapped read hook: {:?}", e))?;
 
@@ -338,7 +337,7 @@ impl<'a> Emulator<'a> {
         self.uc.add_mem_hook(HookType::MEM_READ, 0, u64::MAX, move |uc, _mem_type, addr, size, _value| {
             let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
             let mut replay = replay_read.borrow_mut();
-            println!("mem read: addr=0x{:x} - 0x{:x} (RW)", pc, addr);
+            // println!("mem read: addr=0x{:x} - 0x{:x} (RW)", pc, addr);
 
             match replay.try_match(pc, addr, size as u32) {
                 Some(access) => {

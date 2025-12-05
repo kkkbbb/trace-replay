@@ -129,6 +129,7 @@ class Command:
     LOAD_INSTRUCTION_TRACE = 15
     GET_TRACE_POSITION = 16
     GET_UPCOMING_INSTRUCTIONS = 17
+    RUN_TO = 18
 
 
 class RegId:
@@ -586,6 +587,41 @@ class EmuClient:
             else:
                 break
         return addresses
+
+    def run_to(self, target_addr, max_steps=0):
+        """Run emulation until reaching target address.
+        Args:
+            target_addr: Target address to run to
+            max_steps: Maximum steps (0 = unlimited)
+        Returns: (dict with final_pc/steps_executed/reached_target/error, error)
+        """
+        run_to_msg = encode_uint64(1, target_addr) + encode_uint64(2, max_steps)
+        req = encode_int32(1, Command.RUN_TO) + encode_message(28, run_to_msg)
+
+        resp_data, err = self._send_request(req)
+        if err:
+            return None, err
+
+        fields = decode_message(resp_data)
+        success = fields.get(1, 0) == 1
+        error = fields.get(2, b'').decode('utf-8') if isinstance(fields.get(2), bytes) else ''
+
+        if not success and not fields.get(17):
+            return None, error
+
+        # RunToResponse is at tag 17
+        run_to_resp = fields.get(17, b'')
+        if run_to_resp:
+            resp_fields = decode_message(run_to_resp)
+            result = {
+                'final_pc': resp_fields.get(1, 0),
+                'steps_executed': resp_fields.get(2, 0),
+                'reached_target': resp_fields.get(3, 0) == 1,
+                'error': error,  # Include error message (e.g., MAP error reason)
+            }
+            self.notify('run_to', result)
+            return result, None
+        return None, "No response data"
 
 
 # ============================================================================
@@ -1059,8 +1095,11 @@ class EmuRegForm(idaapi.PluginForm):
         layout.addWidget(self.reg_table)
 
     def on_event(self, event, data=None):
-        if event in ('step', 'regs_changed', 'connected'):
+        if event in ('step', 'regs_changed', 'connected', 'run_to'):
             self.refresh_regs()
+            if event == 'run_to' and data:
+                self.step_count += data.get('steps_executed', 0)
+                self.step_label.setText(str(self.step_count))
         elif event == 'reset':
             self.step_count = 0
             self.step_label.setText("0")
@@ -1691,6 +1730,101 @@ def open_emu_views():
 
 
 # ============================================================================
+# IDA Actions - Run To Cursor
+# ============================================================================
+
+class RunToActionHandler(idaapi.action_handler_t):
+    """Action handler for 'Run to cursor' command."""
+
+    def __init__(self):
+        idaapi.action_handler_t.__init__(self)
+
+    def activate(self, ctx):
+        """Execute run_to when action is triggered."""
+        client = EmuClient.instance()
+        if not client.connected:
+            print("[-] Not connected to emulator server")
+            return 1
+
+        # Get current cursor address in IDA View
+        ea = idc.get_screen_ea()
+        if ea == idaapi.BADADDR:
+            print("[-] Invalid address")
+            return 1
+
+        # Convert IDA EA to emulator address (add so_base)
+        target_addr = ea + client.so_base
+        print(f"[*] Running to 0x{target_addr:X} (IDA EA: 0x{ea:X})")
+
+        # Execute run_to
+        result, err = client.run_to(target_addr, max_steps=100000)
+        if err:
+            print(f"[-] RunTo failed: {err}")
+            return 1
+
+        final_pc = result['final_pc']
+        reached = result['reached_target']
+        steps = result.get('steps_executed', 0)
+        stop_reason = result.get('error', '')
+
+        if reached:
+            print(f"[+] Reached target 0x{target_addr:X} after {steps} steps")
+        else:
+            print(f"[*] Stopped at 0x{final_pc:X} after {steps} steps (target was 0x{target_addr:X})")
+            if stop_reason:
+                print(f"    Reason: {stop_reason}")
+
+        # Highlight final position
+        final_ea = final_pc - client.so_base
+        highlight_ea(final_ea)
+
+        # Refresh upcoming instructions if available
+        if client.inst_trace_loaded:
+            addresses, _ = client.get_upcoming_instructions(5)
+            if addresses:
+                highlight_upcoming(addresses, client.so_base)
+
+        # Notify views to refresh
+        client.notify('run_to', result)
+
+        return 1
+
+    def update(self, ctx):
+        """Enable action when in disassembly view."""
+        if ctx.widget_type == idaapi.BWN_DISASM:
+            return idaapi.AST_ENABLE_FOR_WIDGET
+        return idaapi.AST_DISABLE_FOR_WIDGET
+
+
+# Action descriptor for Run To
+RUN_TO_ACTION_NAME = "emu:run_to_cursor"
+RUN_TO_ACTION_DESC = idaapi.action_desc_t(
+    RUN_TO_ACTION_NAME,
+    "Emu: Run to cursor",
+    RunToActionHandler(),
+    "F4",  # Hotkey
+    "Run emulation to cursor position",
+    -1
+)
+
+
+def register_actions():
+    """Register IDA actions."""
+    # Unregister first in case of reload
+    idaapi.unregister_action(RUN_TO_ACTION_NAME)
+    # Register action
+    if idaapi.register_action(RUN_TO_ACTION_DESC):
+        print(f"[+] Registered action: {RUN_TO_ACTION_NAME} (Hotkey: F4)")
+    else:
+        print(f"[-] Failed to register action: {RUN_TO_ACTION_NAME}")
+
+
+def unregister_actions():
+    """Unregister IDA actions."""
+    idaapi.unregister_action(RUN_TO_ACTION_NAME)
+
+
+# ============================================================================
 # IDA Plugin
 # ============================================================================
 
@@ -1702,6 +1836,7 @@ class EmuPlugin(idaapi.plugin_t):
     wanted_hotkey = "Ctrl+Shift+E"
 
     def init(self):
+        register_actions()
         return idaapi.PLUGIN_OK
 
     def run(self, arg):
@@ -1710,6 +1845,7 @@ class EmuPlugin(idaapi.plugin_t):
 
     def term(self):
         """Called when plugin is unloaded."""
+        unregister_actions()
         cleanup_emu()
 
 
@@ -1719,5 +1855,6 @@ def PLUGIN_ENTRY():
 
 # Run as script
 if __name__ == "__main__":
+    register_actions()
     dialog = EmuSetupDialog()
     dialog.exec_()

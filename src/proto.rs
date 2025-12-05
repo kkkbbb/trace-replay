@@ -60,6 +60,8 @@ pub struct Request {
     pub get_trace_position: Option<GetTracePositionRequest>,
     #[prost(message, optional, tag = "27")]
     pub get_upcoming_instructions: Option<GetUpcomingInstructionsRequest>,
+    #[prost(message, optional, tag = "28")]
+    pub run_to: Option<RunToRequest>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -82,6 +84,8 @@ pub struct Response {
     pub get_trace_position: Option<GetTracePositionResponse>,
     #[prost(message, optional, tag = "16")]
     pub get_upcoming_instructions: Option<GetUpcomingInstructionsResponse>,
+    #[prost(message, optional, tag = "17")]
+    pub run_to: Option<RunToResponse>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -265,6 +269,29 @@ pub struct GetUpcomingInstructionsResponse {
     pub addresses: Vec<u64>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct RunToRequest {
+    /// 目标地址
+    #[prost(uint64, tag = "1")]
+    pub target_addr: u64,
+    /// 最大执行步数（0表示无限制）
+    #[prost(uint64, tag = "2")]
+    pub max_steps: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunToResponse {
+    /// 最终PC地址
+    #[prost(uint64, tag = "1")]
+    pub final_pc: u64,
+    /// 执行的步数
+    #[prost(uint64, tag = "2")]
+    pub steps_executed: u64,
+    /// 是否到达目标地址
+    #[prost(bool, tag = "3")]
+    pub reached_target: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(i32)]
 pub enum Command {
@@ -287,6 +314,7 @@ pub enum Command {
     LoadInstructionTrace = 15,
     GetTracePosition = 16,
     GetUpcomingInstructions = 17,
+    RunTo = 18,
 }
 
 impl Command {
@@ -310,6 +338,7 @@ impl Command {
             15 => Some(Command::LoadInstructionTrace),
             16 => Some(Command::GetTracePosition),
             17 => Some(Command::GetUpcomingInstructions),
+            18 => Some(Command::RunTo),
             _ => None,
         }
     }
