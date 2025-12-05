@@ -62,6 +62,10 @@ pub struct Request {
     pub get_upcoming_instructions: Option<GetUpcomingInstructionsRequest>,
     #[prost(message, optional, tag = "28")]
     pub run_to: Option<RunToRequest>,
+    #[prost(message, optional, tag = "29")]
+    pub query_read_history: Option<QueryReadHistoryRequest>,
+    #[prost(message, optional, tag = "30")]
+    pub query_write_history: Option<QueryWriteHistoryRequest>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -86,6 +90,10 @@ pub struct Response {
     pub get_upcoming_instructions: Option<GetUpcomingInstructionsResponse>,
     #[prost(message, optional, tag = "17")]
     pub run_to: Option<RunToResponse>,
+    #[prost(message, optional, tag = "18")]
+    pub query_read_history: Option<QueryReadHistoryResponse>,
+    #[prost(message, optional, tag = "19")]
+    pub query_write_history: Option<QueryWriteHistoryResponse>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -292,6 +300,55 @@ pub struct RunToResponse {
     pub reached_target: bool,
 }
 
+/// 内存访问记录（用于协议传输）
+#[derive(Clone, PartialEq, Message)]
+pub struct MemAccessRecordProto {
+    /// 执行访问的指令地址
+    #[prost(uint64, tag = "1")]
+    pub pc: u64,
+    /// 被访问的内存地址
+    #[prost(uint64, tag = "2")]
+    pub addr: u64,
+    /// 读取或写入的值
+    #[prost(uint64, tag = "3")]
+    pub value: u64,
+    /// 访问大小 (1, 2, 4, 8)
+    #[prost(uint32, tag = "4")]
+    pub size: u32,
+}
+
+/// 查询读取历史请求
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryReadHistoryRequest {
+    /// 要查询的内存地址
+    #[prost(uint64, tag = "1")]
+    pub addr: u64,
+}
+
+/// 查询读取历史响应
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryReadHistoryResponse {
+    /// 读取历史记录列表
+    #[prost(message, repeated, tag = "1")]
+    pub records: Vec<MemAccessRecordProto>,
+}
+
+/// 查询写入历史请求
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryWriteHistoryRequest {
+    /// 要查询的内存地址
+    #[prost(uint64, tag = "1")]
+    pub addr: u64,
+}
+
+/// 查询写入历史响应
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryWriteHistoryResponse {
+    /// 写入历史记录列表
+    #[prost(message, repeated, tag = "1")]
+    pub records: Vec<MemAccessRecordProto>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(i32)]
 pub enum Command {
@@ -315,6 +372,8 @@ pub enum Command {
     GetTracePosition = 16,
     GetUpcomingInstructions = 17,
     RunTo = 18,
+    QueryReadHistory = 19,
+    QueryWriteHistory = 20,
 }
 
 impl Command {
@@ -339,6 +398,8 @@ impl Command {
             16 => Some(Command::GetTracePosition),
             17 => Some(Command::GetUpcomingInstructions),
             18 => Some(Command::RunTo),
+            19 => Some(Command::QueryReadHistory),
+            20 => Some(Command::QueryWriteHistory),
             _ => None,
         }
     }

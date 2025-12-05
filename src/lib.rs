@@ -6,11 +6,91 @@ pub use unicorn_engine::Prot;
 use std::fs;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::collections::HashMap;
 
 pub mod proto;
 pub mod trace;
 
 pub use trace::{TraceReader, MemReplay, ExternalReturnsReplay, InstructionReplay};
+
+/// 内存访问记录
+#[derive(Clone, Debug)]
+pub struct MemAccessRecord {
+    pub pc: u64,      // 执行访问的指令地址
+    pub addr: u64,    // 被访问的内存地址
+    pub value: u64,   // 读取或写入的值
+    pub size: u32,    // 访问大小 (1, 2, 4, 8)
+}
+
+/// 内存访问历史记录存储
+pub struct MemAccessHistory {
+    /// 读取历史: 内存地址 -> 访问记录列表
+    pub read_history: HashMap<u64, Vec<MemAccessRecord>>,
+    /// 写入历史: 内存地址 -> 访问记录列表
+    pub write_history: HashMap<u64, Vec<MemAccessRecord>>,
+}
+
+impl MemAccessHistory {
+    pub fn new() -> Self {
+        Self {
+            read_history: HashMap::new(),
+            write_history: HashMap::new(),
+        }
+    }
+
+    pub fn record_read(&mut self, pc: u64, addr: u64, value: u64, size: u32) {
+        let record = MemAccessRecord { pc, addr, value, size };
+        self.read_history.entry(addr).or_default().push(record);
+    }
+
+    pub fn record_write(&mut self, pc: u64, addr: u64, value: u64, size: u32) {
+        let record = MemAccessRecord { pc, addr, value, size };
+        self.write_history.entry(addr).or_default().push(record);
+    }
+
+    pub fn query_reads(&self, addr: u64) -> Vec<MemAccessRecord> {
+        // 先尝试精确匹配
+        if let Some(records) = self.read_history.get(&addr) {
+            return records.clone();
+        }
+        // 精确匹配失败，查找覆盖该地址的记录
+        self.find_covering_records(&self.read_history, addr)
+    }
+
+    pub fn query_writes(&self, addr: u64) -> Vec<MemAccessRecord> {
+        // 先尝试精确匹配
+        if let Some(records) = self.write_history.get(&addr) {
+            return records.clone();
+        }
+        // 精确匹配失败，查找覆盖该地址的记录
+        self.find_covering_records(&self.write_history, addr)
+    }
+
+    /// 查找覆盖目标地址的记录
+    /// 遍历历史记录，找到 record.addr <= target_addr < record.addr + record.size 的记录
+    fn find_covering_records(&self, history: &HashMap<u64, Vec<MemAccessRecord>>, target_addr: u64) -> Vec<MemAccessRecord> {
+        let mut result = Vec::new();
+
+        // 遍历所有记录，查找覆盖目标地址的
+        for records in history.values() {
+            for record in records {
+                // 检查该记录是否覆盖目标地址
+                // record.addr <= target_addr < record.addr + record.size
+                let end_addr = record.addr + record.size as u64;
+                if record.addr <= target_addr && target_addr < end_addr {
+                    result.push(record.clone());
+                }
+            }
+        }
+
+        result
+    }
+
+    pub fn clear(&mut self) {
+        self.read_history.clear();
+        self.write_history.clear();
+    }
+}
 
 pub struct Emulator<'a> {
     uc: Unicorn<'a, ()>,
@@ -310,13 +390,14 @@ impl<'a> Emulator<'a> {
         Ok(())
     }
 
-    pub fn setup_mem_replay(&mut self, replay: Rc<RefCell<MemReplay>>) -> Result<()> {
+    pub fn setup_mem_replay(&mut self, replay: Rc<RefCell<MemReplay>>, history: Rc<RefCell<MemAccessHistory>>) -> Result<()> {
         let _ = self.setup_unmapped_write_handler();
         use unicorn_engine::unicorn_const::HookType;
 
         // 共享 replay 给两个 hook
-        let replay_unmapped = Rc::clone(&replay);
+        // let replay_unmapped = Rc::clone(&replay);
         let replay_read = replay;
+        let history_read = history;
 
         // 处理读取未映射内存：先映射，再做trace匹配写入
         self.uc.add_mem_hook(HookType::MEM_READ_UNMAPPED, 0, u64::MAX, move |uc, _mem_type, addr, size, _value| {
@@ -341,6 +422,9 @@ impl<'a> Emulator<'a> {
 
             match replay.try_match(pc, addr, size as u32) {
                 Some(access) => {
+                    // 记录读取到历史
+                    history_read.borrow_mut().record_read(pc, addr, access.value, access.size);
+
                     let bytes = match access.size {
                         1 => (access.value as u8).to_le_bytes().to_vec(),
                         2 => (access.value as u16).to_le_bytes().to_vec(),
@@ -370,6 +454,31 @@ impl<'a> Emulator<'a> {
             }
             true
         }).map_err(|e| anyhow!("Failed to add replay hook: {:?}", e))?;
+        Ok(())
+    }
+
+    /// 安装内存写入追踪 hook，记录所有内存写入到历史
+    pub fn setup_mem_write_tracking(&mut self, history: Rc<RefCell<MemAccessHistory>>) -> Result<()> {
+        use unicorn_engine::unicorn_const::HookType;
+
+        self.uc.add_mem_hook(HookType::MEM_WRITE, 0, u64::MAX, move |uc, _mem_type, addr, size, value| {
+            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+
+            // value 参数是 i64，根据 size 转换为正确的值
+            let actual_value = match size {
+                1 => (value as u8) as u64,
+                2 => (value as u16) as u64,
+                4 => (value as u32) as u64,
+                8 => value as u64,
+                _ => value as u64,
+            };
+
+            // 记录写入到历史
+            history.borrow_mut().record_write(pc, addr, actual_value, size as u32);
+            true  // 允许写入继续
+        }).map_err(|e| anyhow!("Failed to add mem write tracking hook: {:?}", e))?;
+
+        println!("[+] Memory write tracking hook installed");
         Ok(())
     }
 

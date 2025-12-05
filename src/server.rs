@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use bytes::BytesMut;
 use clap::Parser;
 use prost::Message;
-use replay::{Emulator, MemReplay, ExternalReturnsReplay, InstructionReplay, Prot, proto::*};
+use replay::{Emulator, MemReplay, ExternalReturnsReplay, InstructionReplay, Prot, MemAccessHistory, proto::*};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -88,6 +88,7 @@ struct Server {
     replay: Option<Rc<RefCell<MemReplay>>>,
     ext_returns: Option<Rc<RefCell<ExternalReturnsReplay>>>,
     instruction_trace: Option<Rc<RefCell<InstructionReplay>>>,
+    mem_history: Option<Rc<RefCell<MemAccessHistory>>>,
     // State tracking
     so_base: u64,
     so_loaded: bool,
@@ -106,6 +107,7 @@ impl Server {
             replay: None,
             ext_returns: None,
             instruction_trace: None,
+            mem_history: None,
             so_base: 0,
             so_loaded: false,
             trace_loaded: false,
@@ -314,6 +316,8 @@ impl Server {
                 get_trace_position: None,
                 get_upcoming_instructions: None,
                 run_to: None,
+                query_read_history: None,
+                query_write_history: None,
             },
         }
     }
@@ -328,20 +332,20 @@ impl Server {
                 emu.load_so(&r.path, r.base_addr)?;
                 self.so_base = r.base_addr;
                 self.so_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::SetupStack => {
                 let r = req.setup_stack.ok_or_else(|| anyhow!("Missing setup_stack"))?;
                 let emu = self.ensure_emu()?;
                 emu.setup_stack(r.stack_base, r.stack_size)?;
                 self.stack_setup = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::Emulate => {
                 let r = req.emulate.ok_or_else(|| anyhow!("Missing emulate"))?;
                 let emu = self.ensure_emu()?;
                 emu.emulate(r.entry, r.end, r.timeout, r.count as usize)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::ReadReg => {
                 let r = req.read_reg.ok_or_else(|| anyhow!("Missing read_reg"))?;
@@ -359,6 +363,8 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::WriteReg => {
@@ -366,12 +372,12 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 let reg = reg_from_id(r.reg_id)?;
                 emu.set_reg(reg, r.value)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::ReadMem => {
                 let r = req.read_mem.ok_or_else(|| anyhow!("Missing read_mem"))?;
                 let emu = self.ensure_emu()?;
-                println!("[+]read mem:{:x}",r.addr);
+                // println!("[+]read mem:{:x}",r.addr);
                 let data = emu.mem_read(r.addr, r.size as usize)?;
                 Ok(Response {
                     success: true,
@@ -384,19 +390,21 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::WriteMem => {
                 let r = req.write_mem.ok_or_else(|| anyhow!("Missing write_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.mem_write(r.addr, &r.data)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::MapMem => {
                 let r = req.map_mem.ok_or_else(|| anyhow!("Missing map_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.map_memory(r.addr, r.size as usize, prot_from_u32(r.perm))?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::Step => {
                 let _r = req.step.ok_or_else(|| anyhow!("Missing step"))?;
@@ -414,6 +422,8 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::LoadTrace => {
@@ -421,10 +431,19 @@ impl Server {
                 let replay = MemReplay::from_file(&r.path)?;
                 let replay = Rc::new(RefCell::new(replay));
                 self.replay = Some(replay.clone());
+
+                // 创建内存访问历史记录
+                let history = Rc::new(RefCell::new(MemAccessHistory::new()));
+                self.mem_history = Some(history.clone());
+
                 let emu = self.ensure_emu()?;
-                emu.setup_mem_replay(replay)?;
+                // 传递 history 给 setup_mem_replay
+                emu.setup_mem_replay(replay, history.clone())?;
+                // 安装写入追踪 hook
+                emu.setup_mem_write_tracking(history)?;
+
                 self.trace_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::MemMaps => {
                 let emu = self.ensure_emu()?;
@@ -451,6 +470,8 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::GetInfo => {
@@ -471,12 +492,14 @@ impl Server {
                     get_trace_position: None,
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::EnableAutoMap => {
                 let emu = self.ensure_emu()?;
                 emu.setup_unmapped_write_handler()?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::LoadExternalReturns => {
                 let r = req.load_external_returns.ok_or_else(|| anyhow!("Missing load_external_returns"))?;
@@ -486,7 +509,7 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 emu.setup_external_returns_handler(ext_returns)?;
                 self.ext_returns_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::Reset => {
                 // Reset emulator state
@@ -496,6 +519,7 @@ impl Server {
                 self.replay = None;
                 self.ext_returns = None;
                 self.instruction_trace = None;
+                self.mem_history = None;  // 清除内存访问历史
                 self.so_base = 0;
                 self.so_loaded = false;
                 self.trace_loaded = false;
@@ -506,7 +530,7 @@ impl Server {
                 // Reapply startup configuration
                 self.apply_startup_config()?;
                 println!("[+] Server reset complete");
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::LoadInstructionTrace => {
                 let r = req.load_instruction_trace.ok_or_else(|| anyhow!("Missing load_instruction_trace"))?;
@@ -520,7 +544,7 @@ impl Server {
 
                 self.instruction_trace_loaded = true;
                 println!("[+] Instruction trace loaded: {}", r.path);
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::GetTracePosition => {
                 // First get the current PC from emulator
@@ -551,6 +575,8 @@ impl Server {
                     }),
                     get_upcoming_instructions: None,
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::GetUpcomingInstructions => {
@@ -576,6 +602,8 @@ impl Server {
                         addresses,
                     }),
                     run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
                 })
             }
             Command::RunTo => {
@@ -619,6 +647,72 @@ impl Server {
                         steps_executed: steps,
                         reached_target: reached,
                     }),
+                    query_read_history: None,
+                    query_write_history: None,
+                })
+            }
+            Command::QueryReadHistory => {
+                let r = req.query_read_history.ok_or_else(|| anyhow!("Missing query_read_history"))?;
+                let history = self.mem_history.as_ref()
+                    .ok_or_else(|| anyhow!("No memory history available - load trace first"))?;
+
+                let records: Vec<MemAccessRecordProto> = history.borrow()
+                    .query_reads(r.addr)
+                    .into_iter()
+                    .map(|r| MemAccessRecordProto {
+                        pc: r.pc,
+                        addr: r.addr,
+                        value: r.value,
+                        size: r.size,
+                    })
+                    .collect();
+
+                println!("[+] QueryReadHistory: addr=0x{:X}, found {} records", r.addr, records.len());
+                Ok(Response {
+                    success: true,
+                    error: String::new(),
+                    read_reg: None,
+                    read_mem: None,
+                    step: None,
+                    mem_maps: None,
+                    get_info: None,
+                    get_trace_position: None,
+                    get_upcoming_instructions: None,
+                    run_to: None,
+                    query_read_history: Some(QueryReadHistoryResponse { records }),
+                    query_write_history: None,
+                })
+            }
+            Command::QueryWriteHistory => {
+                let r = req.query_write_history.ok_or_else(|| anyhow!("Missing query_write_history"))?;
+                let history = self.mem_history.as_ref()
+                    .ok_or_else(|| anyhow!("No memory history available - load trace first"))?;
+
+                let records: Vec<MemAccessRecordProto> = history.borrow()
+                    .query_writes(r.addr)
+                    .into_iter()
+                    .map(|r| MemAccessRecordProto {
+                        pc: r.pc,
+                        addr: r.addr,
+                        value: r.value,
+                        size: r.size,
+                    })
+                    .collect();
+
+                println!("[+] QueryWriteHistory: addr=0x{:X}, found {} records", r.addr, records.len());
+                Ok(Response {
+                    success: true,
+                    error: String::new(),
+                    read_reg: None,
+                    read_mem: None,
+                    step: None,
+                    mem_maps: None,
+                    get_info: None,
+                    get_trace_position: None,
+                    get_upcoming_instructions: None,
+                    run_to: None,
+                    query_read_history: None,
+                    query_write_history: Some(QueryWriteHistoryResponse { records }),
                 })
             }
         }

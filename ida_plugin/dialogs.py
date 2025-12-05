@@ -1,0 +1,460 @@
+# -*- coding: utf-8 -*-
+"""
+Dialog classes for emulator setup and memory history.
+"""
+
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QGroupBox,
+    QFileDialog, QMessageBox, QTableWidget, QTableWidgetItem,
+    QHeaderView, QTabWidget
+)
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+
+from .client import EmuClient, RegId
+from .highlight import highlight_ea, highlight_upcoming, highlight_history_ea, clear_history_highlight
+
+
+class MemHistoryDialog(QDialog):
+    """Dialog to display memory access history for an address."""
+
+    def __init__(self, addr, parent=None):
+        super().__init__(parent)
+        self.addr = addr
+        self.client = EmuClient.instance()
+        self.read_records = []
+        self.write_records = []
+
+        self.setWindowTitle(f"Memory History: 0x{addr:X}")
+        self.setMinimumSize(600, 400)
+        self.init_ui()
+        self.load_history()
+
+    def closeEvent(self, event):
+        """Clear green highlight when dialog is closed."""
+        clear_history_highlight()
+        super().closeEvent(event)
+
+    def init_ui(self):
+        layout = QVBoxLayout(self)
+
+        # Address label
+        addr_label = QLabel(f"Address: 0x{self.addr:X}")
+        addr_label.setFont(QFont("Consolas", 10))
+        layout.addWidget(addr_label)
+
+        # Tab widget for Reads/Writes
+        self.tab_widget = QTabWidget()
+
+        # Read history table
+        self.read_table = QTableWidget()
+        self.read_table.setColumnCount(3)
+        self.read_table.setHorizontalHeaderLabels(["PC", "Value", "Size"])
+        self.read_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.read_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.read_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.read_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.read_table.setFont(QFont("Consolas", 9))
+        self.read_table.doubleClicked.connect(lambda idx: self.on_row_double_click(self.read_table, idx))
+        self.tab_widget.addTab(self.read_table, "Reads")
+
+        # Write history table
+        self.write_table = QTableWidget()
+        self.write_table.setColumnCount(3)
+        self.write_table.setHorizontalHeaderLabels(["PC", "Value", "Size"])
+        self.write_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.write_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.write_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.write_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.write_table.setFont(QFont("Consolas", 9))
+        self.write_table.doubleClicked.connect(lambda idx: self.on_row_double_click(self.write_table, idx))
+        self.tab_widget.addTab(self.write_table, "Writes")
+
+        layout.addWidget(self.tab_widget)
+
+        # Close button
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.close)
+        btn_layout.addWidget(close_btn)
+        layout.addLayout(btn_layout)
+
+    def load_history(self):
+        """Load read and write history from server."""
+        if not self.client.connected:
+            return
+
+        # Load read history
+        reads, err = self.client.query_read_history(self.addr)
+        if not err and reads:
+            self.read_records = reads
+            self.populate_table(self.read_table, reads)
+
+        # Load write history
+        writes, err = self.client.query_write_history(self.addr)
+        if not err and writes:
+            self.write_records = writes
+            self.populate_table(self.write_table, writes)
+
+        # Update tab titles with counts
+        self.tab_widget.setTabText(0, f"Reads ({len(self.read_records)})")
+        self.tab_widget.setTabText(1, f"Writes ({len(self.write_records)})")
+
+    def populate_table(self, table, records):
+        """Populate table with memory access records."""
+        table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            pc_item = QTableWidgetItem(f"0x{record['pc']:X}")
+            pc_item.setFlags(pc_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row, 0, pc_item)
+
+            value_item = QTableWidgetItem(f"0x{record['value']:X}")
+            value_item.setFlags(value_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row, 1, value_item)
+
+            size_item = QTableWidgetItem(str(record['size']))
+            size_item.setFlags(size_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row, 2, size_item)
+
+    def on_row_double_click(self, table, index):
+        """Handle double-click on a row - jump to PC in IDA and highlight green."""
+        row = index.row()
+        pc_item = table.item(row, 0)
+        if pc_item:
+            try:
+                pc = int(pc_item.text(), 16)
+                ida_ea = pc - self.client.so_base
+                highlight_history_ea(ida_ea)
+            except ValueError:
+                pass
+
+
+class EmuSetupDialog(QDialog):
+    """Setup dialog for emulator configuration."""
+
+    # Callback for opening views (set by main module to avoid circular import)
+    open_views_callback = None
+    # Callback for cleanup (set by main module)
+    cleanup_callback = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.client = EmuClient.instance()
+
+        self.setWindowTitle("Emulator Setup")
+        self.setMinimumWidth(500)
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout(self)
+
+        # Connection
+        conn_group = QGroupBox("Server Connection")
+        conn_layout = QHBoxLayout(conn_group)
+
+        conn_layout.addWidget(QLabel("Host:"))
+        self.host_input = QLineEdit("127.0.0.1")
+        self.host_input.setFixedWidth(120)
+        conn_layout.addWidget(self.host_input)
+
+        conn_layout.addWidget(QLabel("Port:"))
+        self.port_input = QLineEdit("9999")
+        self.port_input.setFixedWidth(60)
+        conn_layout.addWidget(self.port_input)
+
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.clicked.connect(self.on_connect)
+        conn_layout.addWidget(self.connect_btn)
+
+        self.status_label = QLabel("Disconnected")
+        self.status_label.setStyleSheet("color: red;")
+        conn_layout.addWidget(self.status_label)
+        conn_layout.addStretch()
+
+        layout.addWidget(conn_group)
+
+        # Setup
+        setup_group = QGroupBox("Emulator Setup")
+        setup_layout = QGridLayout(setup_group)
+
+        # SO File
+        setup_layout.addWidget(QLabel("SO File:"), 0, 0)
+        self.so_path_input = QLineEdit()
+        setup_layout.addWidget(self.so_path_input, 0, 1)
+        self.so_browse_btn = QPushButton("...")
+        self.so_browse_btn.setFixedWidth(30)
+        self.so_browse_btn.clicked.connect(self.browse_so)
+        setup_layout.addWidget(self.so_browse_btn, 0, 2)
+        setup_layout.addWidget(QLabel("Base:"), 0, 3)
+        self.so_base_input = QLineEdit("0x0")
+        self.so_base_input.setFixedWidth(120)
+        setup_layout.addWidget(self.so_base_input, 0, 4)
+        self.load_so_btn = QPushButton("Load")
+        self.load_so_btn.clicked.connect(self.on_load_so)
+        setup_layout.addWidget(self.load_so_btn, 0, 5)
+        self.set_base_btn = QPushButton("Set Base")
+        self.set_base_btn.clicked.connect(self.on_set_base)
+        setup_layout.addWidget(self.set_base_btn, 0, 6)
+
+        # Stack
+        setup_layout.addWidget(QLabel("Stack Base:"), 1, 0)
+        self.stack_base_input = QLineEdit("0x7F00000000")
+        setup_layout.addWidget(self.stack_base_input, 1, 1)
+        setup_layout.addWidget(QLabel("Size:"), 1, 3)
+        self.stack_size_input = QLineEdit("0x100000")
+        self.stack_size_input.setFixedWidth(120)
+        setup_layout.addWidget(self.stack_size_input, 1, 4)
+        self.setup_stack_btn = QPushButton("Setup")
+        self.setup_stack_btn.clicked.connect(self.on_setup_stack)
+        setup_layout.addWidget(self.setup_stack_btn, 1, 5)
+
+        # Entry
+        setup_layout.addWidget(QLabel("Entry (PC):"), 2, 0)
+        self.entry_input = QLineEdit("0x0")
+        setup_layout.addWidget(self.entry_input, 2, 1)
+        self.set_entry_btn = QPushButton("Set")
+        self.set_entry_btn.clicked.connect(self.on_set_entry)
+        setup_layout.addWidget(self.set_entry_btn, 2, 5)
+
+        # Trace (memory access trace)
+        setup_layout.addWidget(QLabel("Mem Trace:"), 3, 0)
+        self.trace_path_input = QLineEdit()
+        setup_layout.addWidget(self.trace_path_input, 3, 1)
+        self.trace_browse_btn = QPushButton("...")
+        self.trace_browse_btn.setFixedWidth(30)
+        self.trace_browse_btn.clicked.connect(self.browse_trace)
+        setup_layout.addWidget(self.trace_browse_btn, 3, 2)
+        self.load_trace_btn = QPushButton("Load")
+        self.load_trace_btn.clicked.connect(self.on_load_trace)
+        setup_layout.addWidget(self.load_trace_btn, 3, 5)
+
+        # Instruction Trace
+        setup_layout.addWidget(QLabel("Inst Trace:"), 4, 0)
+        self.inst_trace_path_input = QLineEdit()
+        setup_layout.addWidget(self.inst_trace_path_input, 4, 1)
+        self.inst_trace_browse_btn = QPushButton("...")
+        self.inst_trace_browse_btn.setFixedWidth(30)
+        self.inst_trace_browse_btn.clicked.connect(self.browse_inst_trace)
+        setup_layout.addWidget(self.inst_trace_browse_btn, 4, 2)
+        self.load_inst_trace_btn = QPushButton("Load")
+        self.load_inst_trace_btn.clicked.connect(self.on_load_inst_trace)
+        setup_layout.addWidget(self.load_inst_trace_btn, 4, 5)
+
+        layout.addWidget(setup_group)
+
+        # Log
+        self.log_output = QTextEdit()
+        self.log_output.setReadOnly(True)
+        self.log_output.setFont(QFont("Consolas", 9))
+        self.log_output.setMaximumHeight(80)
+        layout.addWidget(self.log_output)
+
+        # Buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+
+        self.open_views_btn = QPushButton("Open Views")
+        self.open_views_btn.clicked.connect(self.open_views)
+        btn_layout.addWidget(self.open_views_btn)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.clicked.connect(self.close)
+        btn_layout.addWidget(self.close_btn)
+
+        self.exit_btn = QPushButton("Exit && Cleanup")
+        self.exit_btn.setStyleSheet("color: red;")
+        self.exit_btn.clicked.connect(self.on_exit)
+        btn_layout.addWidget(self.exit_btn)
+
+        layout.addLayout(btn_layout)
+
+        self.update_status()
+
+    def log(self, msg):
+        self.log_output.append(msg)
+
+    def update_status(self):
+        if self.client.connected:
+            self.connect_btn.setText("Disconnect")
+            self.status_label.setText("Connected")
+            self.status_label.setStyleSheet("color: green;")
+        else:
+            self.connect_btn.setText("Connect")
+            self.status_label.setText("Disconnected")
+            self.status_label.setStyleSheet("color: red;")
+
+    def on_connect(self):
+        if self.client.connected:
+            self.client.disconnect()
+            self.log("Disconnected")
+        else:
+            host = self.host_input.text().strip()
+            try:
+                port = int(self.port_input.text().strip())
+            except ValueError:
+                QMessageBox.warning(self, "Error", "Invalid port")
+                return
+
+            success, msg = self.client.connect(host, port)
+            if success:
+                self.log(f"Connected to {host}:{port}")
+                if self.client.so_loaded:
+                    self.log(f"  SO loaded at base 0x{self.client.so_base:X}")
+                    self.so_base_input.setText(f"0x{self.client.so_base:X}")
+                if self.client.stack_setup:
+                    self.log("  Stack setup: Yes")
+                if self.client.trace_loaded:
+                    self.log("  Trace loaded: Yes")
+            else:
+                QMessageBox.warning(self, "Error", f"Connection failed: {msg}")
+
+        self.update_status()
+
+    def browse_so(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select SO File", "", "SO Files (*.so);;All Files (*)")
+        if path:
+            self.so_path_input.setText(path)
+
+    def browse_trace(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Trace File", "", "All Files (*)")
+        if path:
+            self.trace_path_input.setText(path)
+
+    def on_load_so(self):
+        if not self.client.connected:
+            QMessageBox.warning(self, "Error", "Not connected")
+            return
+
+        path = self.so_path_input.text().strip()
+        if not path:
+            QMessageBox.warning(self, "Error", "Select SO file")
+            return
+
+        try:
+            base = int(self.so_base_input.text().strip(), 0)
+        except ValueError:
+            QMessageBox.warning(self, "Error", "Invalid base address")
+            return
+
+        success, msg = self.client.load_so(path, base)
+        if success:
+            self.log(f"Loaded SO at 0x{base:X}")
+        else:
+            QMessageBox.warning(self, "Error", f"Load failed: {msg}")
+
+    def on_set_base(self):
+        """Set SO base address without loading SO (for server-side preload)."""
+        try:
+            base = int(self.so_base_input.text().strip(), 0)
+        except ValueError:
+            QMessageBox.warning(self, "Error", "Invalid base address")
+            return
+
+        self.client.so_base = base
+        self.log(f"SO base set to 0x{base:X} (for highlight calculation)")
+
+    def on_setup_stack(self):
+        if not self.client.connected:
+            QMessageBox.warning(self, "Error", "Not connected")
+            return
+
+        try:
+            stack_base = int(self.stack_base_input.text().strip(), 0)
+            stack_size = int(self.stack_size_input.text().strip(), 0)
+        except ValueError:
+            QMessageBox.warning(self, "Error", "Invalid stack params")
+            return
+
+        success, msg = self.client.setup_stack(stack_base, stack_size)
+        if success:
+            self.log(f"Stack: 0x{stack_base:X}, size=0x{stack_size:X}")
+        else:
+            QMessageBox.warning(self, "Error", f"Setup failed: {msg}")
+
+    def on_set_entry(self):
+        if not self.client.connected:
+            QMessageBox.warning(self, "Error", "Not connected")
+            return
+
+        try:
+            entry = int(self.entry_input.text().strip(), 0)
+        except ValueError:
+            QMessageBox.warning(self, "Error", "Invalid entry address")
+            return
+
+        success, msg = self.client.write_reg(RegId.PC, entry)
+        if success:
+            self.log(f"Entry set to 0x{entry:X}")
+            highlight_ea(entry - self.client.so_base)
+        else:
+            QMessageBox.warning(self, "Error", f"Set entry failed: {msg}")
+
+    def on_load_trace(self):
+        if not self.client.connected:
+            QMessageBox.warning(self, "Error", "Not connected")
+            return
+
+        path = self.trace_path_input.text().strip()
+        if not path:
+            QMessageBox.warning(self, "Error", "Select trace file")
+            return
+
+        success, msg = self.client.load_trace(path)
+        if success:
+            self.log(f"Loaded trace: {path}")
+        else:
+            QMessageBox.warning(self, "Error", f"Load failed: {msg}")
+
+    def browse_inst_trace(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Instruction Trace File", "", "All Files (*)")
+        if path:
+            self.inst_trace_path_input.setText(path)
+
+    def on_load_inst_trace(self):
+        if not self.client.connected:
+            QMessageBox.warning(self, "Error", "Not connected")
+            return
+
+        path = self.inst_trace_path_input.text().strip()
+        if not path:
+            QMessageBox.warning(self, "Error", "Select instruction trace file")
+            return
+
+        success, msg = self.client.load_instruction_trace(path)
+        if success:
+            self.log(f"Loaded instruction trace: {path}")
+            self.refresh_upcoming_highlights()
+        else:
+            QMessageBox.warning(self, "Error", f"Load failed: {msg}")
+
+    def refresh_upcoming_highlights(self):
+        """Refresh upcoming instruction highlights."""
+        if not self.client.connected:
+            return
+
+        if not self.client.inst_trace_loaded:
+            return
+
+        addresses, err = self.client.get_upcoming_instructions(5)
+        if not err and addresses:
+            highlight_upcoming(addresses, self.client.so_base)
+            self.log(f"Upcoming: {', '.join(f'0x{a:X}' for a in addresses)}")
+
+    def open_views(self):
+        if EmuSetupDialog.open_views_callback:
+            EmuSetupDialog.open_views_callback()
+
+    def on_exit(self):
+        """Exit and cleanup all emulator resources."""
+        reply = QMessageBox.question(
+            self, "Exit Emulator",
+            "This will disconnect and close all emulator views.\nContinue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.close()
+            if EmuSetupDialog.cleanup_callback:
+                QTimer.singleShot(100, EmuSetupDialog.cleanup_callback)
