@@ -194,6 +194,8 @@ class EmuClient:
         fields = decode_message(resp_data)
         success = fields.get(1, 0) == 1
         error = fields.get(2, b'').decode('utf-8') if isinstance(fields.get(2), bytes) else ''
+        if success:
+            self._fetch_server_info()
         return success, error if not success else "OK"
 
     def step(self):
@@ -392,19 +394,7 @@ class EmuClient:
         """Load instruction execution trace file.
         Returns: (success, error_msg)
         """
-        trace_msg = encode_string(1, path)
-        req = encode_int32(1, Command.LOAD_INSTRUCTION_TRACE) + encode_message(25, trace_msg)
-
-        resp_data, err = self._send_request(req)
-        if err:
-            return False, err
-
-        fields = decode_message(resp_data)
-        success = fields.get(1, 0) == 1
-        error = fields.get(2, b'').decode('utf-8') if isinstance(fields.get(2), bytes) else ''
-        if success:
-            self.inst_trace_loaded = True
-        return success, error if not success else "OK"
+        return False, "LoadInstructionTrace is obsolete; use Load Trace with trace_bundle.pb"
 
     def get_trace_position(self):
         """Get current trace position and verify match with unicorn PC.

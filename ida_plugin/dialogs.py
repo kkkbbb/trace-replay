@@ -218,8 +218,8 @@ class EmuSetupDialog(QDialog):
         self.set_entry_btn.clicked.connect(self.on_set_entry)
         setup_layout.addWidget(self.set_entry_btn, 2, 5)
 
-        # Trace (memory access trace)
-        setup_layout.addWidget(QLabel("Mem Trace:"), 3, 0)
+        # Trace bundle
+        setup_layout.addWidget(QLabel("Trace Bundle:"), 3, 0)
         self.trace_path_input = QLineEdit()
         setup_layout.addWidget(self.trace_path_input, 3, 1)
         self.trace_browse_btn = QPushButton("...")
@@ -229,18 +229,6 @@ class EmuSetupDialog(QDialog):
         self.load_trace_btn = QPushButton("Load")
         self.load_trace_btn.clicked.connect(self.on_load_trace)
         setup_layout.addWidget(self.load_trace_btn, 3, 5)
-
-        # Instruction Trace
-        setup_layout.addWidget(QLabel("Inst Trace:"), 4, 0)
-        self.inst_trace_path_input = QLineEdit()
-        setup_layout.addWidget(self.inst_trace_path_input, 4, 1)
-        self.inst_trace_browse_btn = QPushButton("...")
-        self.inst_trace_browse_btn.setFixedWidth(30)
-        self.inst_trace_browse_btn.clicked.connect(self.browse_inst_trace)
-        setup_layout.addWidget(self.inst_trace_browse_btn, 4, 2)
-        self.load_inst_trace_btn = QPushButton("Load")
-        self.load_inst_trace_btn.clicked.connect(self.on_load_inst_trace)
-        setup_layout.addWidget(self.load_inst_trace_btn, 4, 5)
 
         layout.addWidget(setup_group)
 
@@ -398,33 +386,12 @@ class EmuSetupDialog(QDialog):
 
         path = self.trace_path_input.text().strip()
         if not path:
-            QMessageBox.warning(self, "Error", "Select trace file")
+            QMessageBox.warning(self, "Error", "Select trace_bundle.pb")
             return
 
         success, msg = self.client.load_trace(path)
         if success:
-            self.log(f"Loaded trace: {path}")
-        else:
-            QMessageBox.warning(self, "Error", f"Load failed: {msg}")
-
-    def browse_inst_trace(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select Instruction Trace File", "", "All Files (*)")
-        if path:
-            self.inst_trace_path_input.setText(path)
-
-    def on_load_inst_trace(self):
-        if not self.client.connected:
-            QMessageBox.warning(self, "Error", "Not connected")
-            return
-
-        path = self.inst_trace_path_input.text().strip()
-        if not path:
-            QMessageBox.warning(self, "Error", "Select instruction trace file")
-            return
-
-        success, msg = self.client.load_instruction_trace(path)
-        if success:
-            self.log(f"Loaded instruction trace: {path}")
+            self.log(f"Loaded trace bundle: {path}")
             self.refresh_upcoming_highlights()
         else:
             QMessageBox.warning(self, "Error", f"Load failed: {msg}")
