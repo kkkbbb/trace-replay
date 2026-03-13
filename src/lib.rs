@@ -11,7 +11,10 @@ use std::collections::HashMap;
 pub mod proto;
 pub mod trace;
 
-pub use trace::{TraceReader, MemReplay, ExternalReturnsReplay, InstructionReplay};
+pub use trace::{
+    load_dynamic_exec_regions, load_trace_context, DynamicExecRegion, ExternalReturnsReplay,
+    InstructionReplay, MemReplay, TraceContext, TraceReader,
+};
 
 /// 内存访问记录
 #[derive(Clone, Debug)]
@@ -425,7 +428,7 @@ impl<'a> Emulator<'a> {
         let history_read = history;
 
         // 处理读取未映射内存：先映射，再做trace匹配写入
-        self.uc.add_mem_hook(HookType::MEM_READ_UNMAPPED, 0, u64::MAX, move |uc, _mem_type, addr, size, _value| {
+        self.uc.add_mem_hook(HookType::MEM_READ_UNMAPPED, 0, u64::MAX, move |uc, _mem_type, addr, _size, _value| {
             let aligned_addr = addr & !0xFFF;
             println!("[*] Auto-mapping unmapped read: addr=0x{:x} -> aligned=0x{:x}, size=0x1000", addr, aligned_addr);
 

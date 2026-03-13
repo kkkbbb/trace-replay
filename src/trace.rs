@@ -1,20 +1,99 @@
-use crate::proto::{MemAccess, ExternalReturn};
+use crate::proto::{ExternalReturn, MemAccess};
 use anyhow::Result;
-use prost::Message;
+use prost::{Message, Oneof};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 
-pub struct TraceReader {
+pub const TRACE_BUNDLE_MAGIC: &[u8; 4] = b"TRB1";
+
+fn normalize_tbi_addr(addr: u64) -> u64 {
+    addr & 0x00ff_ffff_ffff_ffff
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TraceBundleEvent {
+    #[prost(oneof = "TraceBundleEventKind", tags = "1, 2, 3, 4, 5")]
+    kind: Option<TraceBundleEventKind>,
+}
+
+#[derive(Clone, PartialEq, Oneof)]
+enum TraceBundleEventKind {
+    #[prost(uint64, tag = "1")]
+    InstructionAddr(u64),
+    #[prost(message, tag = "2")]
+    MemAccess(MemAccess),
+    #[prost(message, tag = "3")]
+    ExternalReturn(ExternalReturn),
+    #[prost(message, tag = "4")]
+    DynamicExecChunk(DynamicExecChunk),
+    #[prost(message, tag = "5")]
+    TraceContext(TraceContext),
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DynamicExecChunk {
+    #[prost(uint64, tag = "1")]
+    start_addr: u64,
+    #[prost(uint64, tag = "2")]
+    end_addr: u64,
+    #[prost(uint32, tag = "3")]
+    perm: u32,
+    #[prost(string, tag = "4")]
+    path: String,
+    #[prost(uint64, tag = "5")]
+    chunk_offset: u64,
+    #[prost(bytes, tag = "6")]
+    data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TraceContext {
+    #[prost(uint64, repeated, tag = "1")]
+    pub x: Vec<u64>,
+    #[prost(uint64, tag = "2")]
+    pub sp: u64,
+    #[prost(uint64, tag = "3")]
+    pub pc: u64,
+    #[prost(uint64, tag = "4")]
+    pub nzcv: u64,
+    #[prost(uint64, tag = "5")]
+    pub tpidr_el0: u64,
+    #[prost(uint64, repeated, tag = "6")]
+    pub q: Vec<u64>,
+    #[prost(uint64, tag = "7")]
+    pub fpcr: u64,
+    #[prost(uint64, tag = "8")]
+    pub fpsr: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DynamicExecRegion {
+    pub start_addr: u64,
+    pub end_addr: u64,
+    pub perm: u32,
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
+struct BundleReader {
     reader: BufReader<File>,
 }
 
-impl TraceReader {
-    pub fn open(path: &str) -> Result<Self> {
+impl BundleReader {
+    fn open(path: &str) -> Result<Self> {
         let file = File::open(path)?;
-        Ok(Self {
-            reader: BufReader::new(file),
-        })
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic)?;
+        if &magic != TRACE_BUNDLE_MAGIC {
+            return Err(anyhow::anyhow!(
+                "invalid trace bundle magic for {}: expected {:?}",
+                path,
+                TRACE_BUNDLE_MAGIC
+            ));
+        }
+        Ok(Self { reader })
     }
 
     fn read_varint(&mut self) -> Result<Option<u64>> {
@@ -24,9 +103,9 @@ impl TraceReader {
             let mut byte = [0u8; 1];
             if self.reader.read_exact(&mut byte).is_err() {
                 if shift == 0 {
-                    return Ok(None); // EOF
+                    return Ok(None);
                 }
-                return Err(anyhow::anyhow!("Unexpected EOF in varint"));
+                return Err(anyhow::anyhow!("Unexpected EOF in bundle varint"));
             }
             value |= ((byte[0] & 0x7F) as u64) << shift;
             if byte[0] & 0x80 == 0 {
@@ -34,12 +113,12 @@ impl TraceReader {
             }
             shift += 7;
             if shift >= 64 {
-                return Err(anyhow::anyhow!("Varint too long"));
+                return Err(anyhow::anyhow!("Bundle varint too long"));
             }
         }
     }
 
-    pub fn read_next(&mut self) -> Result<Option<MemAccess>> {
+    fn read_next_event(&mut self) -> Result<Option<TraceBundleEvent>> {
         let len = match self.read_varint()? {
             Some(len) => len as usize,
             None => return Ok(None),
@@ -47,9 +126,91 @@ impl TraceReader {
 
         let mut data = vec![0u8; len];
         self.reader.read_exact(&mut data)?;
+        Ok(Some(TraceBundleEvent::decode(&data[..])?))
+    }
 
-        let access = MemAccess::decode(&data[..])?;
-        Ok(Some(access))
+    fn read_next_mem_access(&mut self) -> Result<Option<MemAccess>> {
+        while let Some(event) = self.read_next_event()? {
+            if let Some(TraceBundleEventKind::MemAccess(mut access)) = event.kind {
+                access.access_addr = normalize_tbi_addr(access.access_addr);
+                return Ok(Some(access));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_next_instruction(&mut self) -> Result<Option<u64>> {
+        while let Some(event) = self.read_next_event()? {
+            if let Some(TraceBundleEventKind::InstructionAddr(addr)) = event.kind {
+                return Ok(Some(addr));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_trace_context(&mut self) -> Result<Option<TraceContext>> {
+        while let Some(event) = self.read_next_event()? {
+            if let Some(TraceBundleEventKind::TraceContext(ctx)) = event.kind {
+                return Ok(Some(ctx));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn load_dynamic_exec_regions(path: &str) -> Result<Vec<DynamicExecRegion>> {
+    let mut reader = BundleReader::open(path)?;
+    let mut regions: HashMap<(u64, u64), DynamicExecRegion> = HashMap::new();
+
+    while let Some(event) = reader.read_next_event()? {
+        let Some(TraceBundleEventKind::DynamicExecChunk(chunk)) = event.kind else {
+            continue;
+        };
+
+        let key = (chunk.start_addr, chunk.end_addr);
+        let region = regions.entry(key).or_insert_with(|| DynamicExecRegion {
+            start_addr: chunk.start_addr,
+            end_addr: chunk.end_addr,
+            perm: chunk.perm,
+            path: chunk.path.clone(),
+            data: vec![0u8; (chunk.end_addr - chunk.start_addr) as usize],
+        });
+
+        let start = chunk.chunk_offset as usize;
+        let end = start.saturating_add(chunk.data.len());
+        if end > region.data.len() {
+            return Err(anyhow::anyhow!(
+                "dynamic exec chunk out of bounds: region {:#x}-{:#x}, chunk {}..{}",
+                chunk.start_addr,
+                chunk.end_addr,
+                start,
+                end
+            ));
+        }
+        region.data[start..end].copy_from_slice(&chunk.data);
+    }
+
+    Ok(regions.into_values().collect())
+}
+
+pub fn load_trace_context(path: &str) -> Result<Option<TraceContext>> {
+    let mut reader = BundleReader::open(path)?;
+    reader.read_trace_context()
+}
+
+pub struct TraceReader {
+    reader: BundleReader,
+}
+
+impl TraceReader {
+    pub fn open(path: &str) -> Result<Self> {
+        Ok(Self {
+            reader: BundleReader::open(path)?,
+        })
+    }
+
+    pub fn read_next(&mut self) -> Result<Option<MemAccess>> {
+        self.reader.read_next_mem_access()
     }
 }
 
@@ -77,7 +238,10 @@ impl MemReplay {
 
     pub fn try_match(&mut self, pc: u64, addr: u64, size: u32) -> Option<MemAccess> {
         let access = self.peek()?;
-        if access.inst_addr == pc && access.access_addr == addr && access.size == size {
+        if access.inst_addr == pc
+            && access.access_addr == normalize_tbi_addr(addr)
+            && access.size == size
+        {
             self.consume()
         } else {
             None
@@ -85,37 +249,26 @@ impl MemReplay {
     }
 }
 
-/// 指令执行日志读取器 - 读取8字节地址序列
 pub struct InstructionTraceReader {
-    reader: BufReader<File>,
+    reader: BundleReader,
 }
 
 impl InstructionTraceReader {
     pub fn open(path: &str) -> Result<Self> {
-        let file = File::open(path)?;
         Ok(Self {
-            reader: BufReader::new(file),
+            reader: BundleReader::open(path)?,
         })
     }
 
     pub fn read_next(&mut self) -> Result<Option<u64>> {
-        let mut buf = [0u8; 8];
-        match self.reader.read_exact(&mut buf) {
-            Ok(_) => Ok(Some(u64::from_le_bytes(buf))),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.reader.read_next_instruction()
     }
 }
 
-/// 指令执行日志回放器
 pub struct InstructionReplay {
     reader: InstructionTraceReader,
-    /// 当前位置索引
     position: usize,
-    /// 预读取缓冲区
     buffer: Vec<u64>,
-    /// 是否已到达文件末尾
     eof: bool,
 }
 
@@ -128,12 +281,10 @@ impl InstructionReplay {
             buffer: Vec::new(),
             eof: false,
         };
-        // 预读取一些地址
         replay.ensure_buffered(16)?;
         Ok(replay)
     }
 
-    /// 确保缓冲区中至少有 count 个地址可用
     fn ensure_buffered(&mut self, count: usize) -> Result<()> {
         while !self.eof && self.buffer.len() < count {
             match self.reader.read_next()? {
@@ -144,24 +295,20 @@ impl InstructionReplay {
         Ok(())
     }
 
-    /// 获取当前位置索引
     pub fn position(&self) -> usize {
         self.position
     }
 
-    /// 查看当前应执行的指令地址（不消耗）
     pub fn peek(&mut self) -> Result<Option<u64>> {
         self.ensure_buffered(1)?;
         Ok(self.buffer.first().copied())
     }
 
-    /// 查看接下来的 n 条指令地址
     pub fn peek_n(&mut self, n: usize) -> Result<Vec<u64>> {
         self.ensure_buffered(n)?;
         Ok(self.buffer.iter().take(n).copied().collect())
     }
 
-    /// 消耗当前指令并前进
     pub fn consume(&mut self) -> Result<Option<u64>> {
         self.ensure_buffered(1)?;
         if self.buffer.is_empty() {
@@ -172,8 +319,6 @@ impl InstructionReplay {
         }
     }
 
-    /// 验证并消耗：检查 pc 是否与日志中的地址匹配
-    /// 返回 Ok(true) 匹配成功，Ok(false) 日志已耗尽，Err 不匹配
     pub fn verify_and_consume(&mut self, pc: u64) -> Result<bool> {
         self.ensure_buffered(1)?;
         match self.buffer.first() {
@@ -191,80 +336,30 @@ impl InstructionReplay {
                     ))
                 }
             }
-            None => Ok(false), // 日志已耗尽
+            None => Ok(false),
         }
     }
 }
 
-/// 外部返回日志读取器
-pub struct ExternalReturnsReader {
-    reader: BufReader<File>,
-}
-
-impl ExternalReturnsReader {
-    pub fn open(path: &str) -> Result<Self> {
-        let file = File::open(path)?;
-        Ok(Self {
-            reader: BufReader::new(file),
-        })
-    }
-
-    fn read_varint(&mut self) -> Result<Option<u64>> {
-        let mut value: u64 = 0;
-        let mut shift = 0;
-        loop {
-            let mut byte = [0u8; 1];
-            if self.reader.read_exact(&mut byte).is_err() {
-                if shift == 0 {
-                    return Ok(None); // EOF
-                }
-                return Err(anyhow::anyhow!("Unexpected EOF in varint"));
-            }
-            value |= ((byte[0] & 0x7F) as u64) << shift;
-            if byte[0] & 0x80 == 0 {
-                return Ok(Some(value));
-            }
-            shift += 7;
-            if shift >= 64 {
-                return Err(anyhow::anyhow!("Varint too long"));
-            }
-        }
-    }
-
-    pub fn read_next(&mut self) -> Result<Option<ExternalReturn>> {
-        let len = match self.read_varint()? {
-            Some(len) => len as usize,
-            None => return Ok(None),
-        };
-
-        let mut data = vec![0u8; len];
-        self.reader.read_exact(&mut data)?;
-
-        let ret = ExternalReturn::decode(&data[..])?;
-        Ok(Some(ret))
-    }
-}
-
-/// 外部返回日志管理器，按返回地址索引
 pub struct ExternalReturnsReplay {
-    /// 按返回地址索引的返回值队列（同一地址可能被调用多次）
     returns: HashMap<u64, Vec<u64>>,
 }
 
 impl ExternalReturnsReplay {
     pub fn from_file(path: &str) -> Result<Self> {
-        let mut reader = ExternalReturnsReader::open(path)?;
+        let mut reader = BundleReader::open(path)?;
         let mut returns: HashMap<u64, Vec<u64>> = HashMap::new();
 
-        while let Some(ret) = reader.read_next()? {
-            returns.entry(ret.return_addr).or_default().push(ret.return_value);
+        while let Some(event) = reader.read_next_event()? {
+            if let Some(TraceBundleEventKind::ExternalReturn(ret)) = event.kind {
+                returns.entry(ret.return_addr).or_default().push(ret.return_value);
+            }
         }
 
         println!("[+] Loaded {} external return addresses", returns.len());
         Ok(Self { returns })
     }
 
-    /// 获取指定返回地址的返回值（FIFO顺序）
     pub fn get_return_value(&mut self, return_addr: u64) -> Option<u64> {
         let values = self.returns.get_mut(&return_addr)?;
         if values.is_empty() {
@@ -274,8 +369,10 @@ impl ExternalReturnsReplay {
         }
     }
 
-    /// 检查是否有指定地址的返回记录
     pub fn has_return(&self, return_addr: u64) -> bool {
-        self.returns.get(&return_addr).map(|v| !v.is_empty()).unwrap_or(false)
+        self.returns
+            .get(&return_addr)
+            .map(|values| !values.is_empty())
+            .unwrap_or(false)
     }
 }

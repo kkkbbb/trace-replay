@@ -2,7 +2,10 @@ use anyhow::{anyhow, Result};
 use bytes::BytesMut;
 use clap::Parser;
 use prost::Message;
-use replay::{Emulator, MemReplay, ExternalReturnsReplay, InstructionReplay, Prot, MemAccessHistory, proto::*};
+use replay::{
+    load_dynamic_exec_regions, load_trace_context, proto::*, Emulator, ExternalReturnsReplay,
+    InstructionReplay, MemAccessHistory, MemReplay, Prot,
+};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,14 +44,6 @@ struct Args {
     #[arg(long, value_parser = parse_hex)]
     entry: Option<u64>,
 
-    /// Path to external returns log file
-    #[arg(long)]
-    external_returns: Option<String>,
-
-    /// Path to instruction execution trace file (8-byte addresses)
-    #[arg(long)]
-    inst_trace: Option<String>,
-
     /// Function arguments (ARM64 ABI: first 8 in X0-X7, rest on stack)
     /// Can be specified multiple times in order: --arg 0x1234 --arg 0x5678
     #[arg(long = "arg", value_parser = parse_hex)]
@@ -73,6 +68,37 @@ fn reg_from_id(id: u32) -> Result<RegisterARM64> {
         32 => RegisterARM64::PC,
         _ => return Err(anyhow!("Invalid register id: {}", id)),
     })
+}
+
+fn normalize_tbi_addr(addr: u64) -> u64 {
+    addr & 0x00ff_ffff_ffff_ffff
+}
+
+fn q_reg_from_index(index: usize) -> Result<RegisterARM64> {
+    Ok(unsafe { std::mem::transmute::<u32, RegisterARM64>(index as u32 + RegisterARM64::Q0 as u32) })
+}
+
+fn restore_trace_context(emu: &mut Emulator<'static>, ctx: &replay::TraceContext) -> Result<()> {
+    for (idx, value) in ctx.x.iter().copied().enumerate().take(31) {
+        let value = if idx == 29 { normalize_tbi_addr(value) } else { value };
+        emu.set_reg(reg_from_id(idx as u32)?, value)?;
+    }
+    emu.set_reg(RegisterARM64::SP, normalize_tbi_addr(ctx.sp))?;
+    emu.set_reg(RegisterARM64::PC, ctx.pc)?;
+    emu.set_reg(RegisterARM64::NZCV, ctx.nzcv)?;
+    emu.set_reg(RegisterARM64::TPIDR_EL0, normalize_tbi_addr(ctx.tpidr_el0))?;
+    for i in 0..32 {
+        if ctx.q.len() < (i + 1) * 2 {
+            break;
+        }
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&ctx.q[i * 2].to_le_bytes());
+        bytes[8..].copy_from_slice(&ctx.q[i * 2 + 1].to_le_bytes());
+        emu.inner_mut().reg_write_long(q_reg_from_index(i)?, &bytes)?;
+    }
+    emu.set_reg(RegisterARM64::FPCR, ctx.fpcr)?;
+    emu.set_reg(RegisterARM64::FPSR, ctx.fpsr)?;
+    Ok(())
 }
 
 fn prot_from_u32(p: u32) -> Prot {
@@ -175,36 +201,6 @@ impl Server {
                 return Err(anyhow!("LoadTrace failed: {}", resp.error));
             }
             println!("[+] Trace loaded successfully");
-        }
-
-        // Load external returns if specified
-        if let Some(ref ext_path) = args.external_returns {
-            println!("[*] Loading external returns: {}", ext_path);
-            let req = Request {
-                cmd: Command::LoadExternalReturns as i32,
-                load_external_returns: Some(LoadExternalReturnsRequest { path: ext_path.clone() }),
-                ..Default::default()
-            };
-            let resp = self.handle_request(req);
-            if !resp.success {
-                return Err(anyhow!("LoadExternalReturns failed: {}", resp.error));
-            }
-            println!("[+] External returns loaded successfully");
-        }
-
-        // Load instruction trace if specified
-        if let Some(ref inst_path) = args.inst_trace {
-            println!("[*] Loading instruction trace: {}", inst_path);
-            let req = Request {
-                cmd: Command::LoadInstructionTrace as i32,
-                load_instruction_trace: Some(LoadInstructionTraceRequest { path: inst_path.clone() }),
-                ..Default::default()
-            };
-            let resp = self.handle_request(req);
-            if !resp.success {
-                return Err(anyhow!("LoadInstructionTrace failed: {}", resp.error));
-            }
-            println!("[+] Instruction trace loaded successfully");
         }
 
         // Set entry point if specified
@@ -428,21 +424,59 @@ impl Server {
             }
             Command::LoadTrace => {
                 let r = req.load_trace.ok_or_else(|| anyhow!("Missing load_trace"))?;
+                let dynamic_exec_regions = load_dynamic_exec_regions(&r.path)?;
+                let trace_context = load_trace_context(&r.path)?;
                 let replay = MemReplay::from_file(&r.path)?;
                 let replay = Rc::new(RefCell::new(replay));
                 self.replay = Some(replay.clone());
+
+                let ext_returns = ExternalReturnsReplay::from_file(&r.path)?;
+                let ext_returns = Rc::new(RefCell::new(ext_returns));
+                self.ext_returns = Some(ext_returns.clone());
+
+                let inst_trace = InstructionReplay::from_file(&r.path)?;
+                let inst_trace = Rc::new(RefCell::new(inst_trace));
+                self.instruction_trace = Some(inst_trace.clone());
 
                 // 创建内存访问历史记录
                 let history = Rc::new(RefCell::new(MemAccessHistory::new()));
                 self.mem_history = Some(history.clone());
 
                 let emu = self.ensure_emu()?;
-                // 传递 history 给 setup_mem_replay
+                if let Some(ctx) = trace_context {
+                    restore_trace_context(emu, &ctx)?;
+                    println!(
+                        "[+] Restored trace context: pc=0x{:X} sp=0x{:X} tpidr_el0=0x{:X}",
+                        ctx.pc, ctx.sp, ctx.tpidr_el0
+                    );
+                }
+                for region in dynamic_exec_regions {
+                    emu.map_memory(
+                        region.start_addr,
+                        (region.end_addr - region.start_addr) as usize,
+                        prot_from_u32(region.perm),
+                    )?;
+                    emu.mem_write(region.start_addr, &region.data)?;
+                    println!(
+                        "[+] Loaded dynamic exec region: 0x{:X}-0x{:X} perm={} path={}",
+                        region.start_addr,
+                        region.end_addr,
+                        region.perm,
+                        if region.path.is_empty() {
+                            "<anon>"
+                        } else {
+                            &region.path
+                        }
+                    );
+                }
                 emu.setup_mem_replay(replay, history.clone())?;
-                // 安装写入追踪 hook
                 emu.setup_mem_write_tracking(history)?;
+                emu.setup_external_returns_handler(ext_returns, instruction_trace.clone())?;
+                emu.setup_instruction_trace(inst_trace)?;
 
                 self.trace_loaded = true;
+                self.ext_returns_loaded = true;
+                self.instruction_trace_loaded = true;
                 Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::MemMaps => {
@@ -502,14 +536,7 @@ impl Server {
                 Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::LoadExternalReturns => {
-                let r = req.load_external_returns.ok_or_else(|| anyhow!("Missing load_external_returns"))?;
-                let ext_returns = ExternalReturnsReplay::from_file(&r.path)?;
-                let ext_returns = Rc::new(RefCell::new(ext_returns));
-                self.ext_returns = Some(ext_returns.clone());
-                let emu = self.ensure_emu()?;
-                emu.setup_external_returns_handler(ext_returns, self.instruction_trace.clone())?;
-                self.ext_returns_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Err(anyhow!("LoadExternalReturns is obsolete; use LoadTrace with trace_bundle.pb"))
             }
             Command::Reset => {
                 // Reset emulator state
@@ -533,18 +560,7 @@ impl Server {
                 Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
             Command::LoadInstructionTrace => {
-                let r = req.load_instruction_trace.ok_or_else(|| anyhow!("Missing load_instruction_trace"))?;
-                let inst_trace = InstructionReplay::from_file(&r.path)?;
-                let inst_trace = Rc::new(RefCell::new(inst_trace));
-                self.instruction_trace = Some(inst_trace.clone());
-
-                // Install code hook for instruction trace validation
-                let emu = self.ensure_emu()?;
-                emu.setup_instruction_trace(inst_trace)?;
-
-                self.instruction_trace_loaded = true;
-                println!("[+] Instruction trace loaded: {}", r.path);
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Err(anyhow!("LoadInstructionTrace is obsolete; use LoadTrace with trace_bundle.pb"))
             }
             Command::GetTracePosition => {
                 // First get the current PC from emulator
