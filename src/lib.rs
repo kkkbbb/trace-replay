@@ -338,13 +338,18 @@ impl<'a> Emulator<'a> {
     }
 
     /// 安装外部调用处理hook，当跳转到未映射地址时，从日志获取返回值并跳过
-    pub fn setup_external_returns_handler(&mut self, ext_returns: Rc<RefCell<ExternalReturnsReplay>>) -> Result<()> {
+    pub fn setup_external_returns_handler(
+        &mut self,
+        ext_returns: Rc<RefCell<ExternalReturnsReplay>>,
+        instruction_trace: Option<Rc<RefCell<InstructionReplay>>>,
+    ) -> Result<()> {
         use unicorn_engine::unicorn_const::HookType;
 
         // 用于在 code hook 中记录最后执行的 PC
         let last_pc = Rc::new(RefCell::new(0u64));
         let last_pc_for_code = Rc::clone(&last_pc);
         let last_pc_for_fetch = Rc::clone(&last_pc);
+        let trace_for_fetch = instruction_trace.clone();
 
         // 添加 code hook，在每条指令执行前记录 PC
         self.uc.add_code_hook(0, u64::MAX, move |_uc, addr, _size| {
@@ -355,35 +360,55 @@ impl<'a> Emulator<'a> {
             // MEM_FETCH_UNMAPPED 时：
             // - 使用 code hook 记录的 last_pc 作为调用指令地址
             // - addr 是目标未映射地址（外部函数地址）
-            // - 返回地址 = last_pc + 4（ARM64指令固定4字节）
+            // - 优先使用 trace 中的下一条预期 PC 作为恢复地址，避免 PAC/LR 差异
 
             let call_pc = *last_pc_for_fetch.borrow();
             let return_addr = uc.reg_read(RegisterARM64::LR).unwrap();
+            let trace_resume = trace_for_fetch
+                .as_ref()
+                .and_then(|trace| trace.borrow_mut().peek().ok().flatten());
 
-            println!("[*] External call: PC=0x{:x} -> target=0x{:x}, return_addr=0x{:x}", call_pc, addr, return_addr);
+            println!(
+                "[*] External call: PC=0x{:x} -> target=0x{:x}, return_addr=0x{:x}, trace_resume={}",
+                call_pc,
+                addr,
+                return_addr,
+                trace_resume
+                    .map(|pc| format!("0x{:x}", pc))
+                    .unwrap_or_else(|| "<none>".to_string())
+            );
 
             let mut ext = ext_returns.borrow_mut();
 
-            if let Some(ret_value) = ext.get_return_value(return_addr) {
-                println!("[+] Found external return: return_addr=0x{:x} -> x0=0x{:x}", return_addr, ret_value);
+            let mut resume_addr = return_addr;
+            let mut return_value = ext.get_return_value(return_addr);
 
-                // 设置返回值到X0
+            if return_value.is_none() {
+                if let Some(expected_pc) = trace_resume {
+                    resume_addr = expected_pc;
+                    return_value = ext.get_return_value(expected_pc);
+                }
+            }
+
+            if let Some(ret_value) = return_value {
+                println!("[+] Found external return: resume=0x{:x} -> x0=0x{:x}", resume_addr, ret_value);
                 if let Err(e) = uc.reg_write(RegisterARM64::X0, ret_value) {
                     eprintln!("[!] Failed to set X0: {:?}", e);
                     return false;
                 }
-
-                // 设置PC到返回地址（跳过外部调用）
-                if let Err(e) = uc.reg_write(RegisterARM64::PC, return_addr) {
-                    eprintln!("[!] Failed to set PC: {:?}", e);
-                    return false;
-                }
-
-                true
+            } else if trace_resume.is_some() {
+                println!("[+] Trace-guided resume without return override: resume=0x{:x}", resume_addr);
             } else {
                 eprintln!("[!] No external return record for return_addr=0x{:x}", return_addr);
-                false // 停止执行
+                return false;
             }
+
+            if let Err(e) = uc.reg_write(RegisterARM64::PC, resume_addr) {
+                eprintln!("[!] Failed to set PC: {:?}", e);
+                return false;
+            }
+
+            true
         }).map_err(|e| anyhow!("Failed to add external returns hook: {:?}", e))?;
 
         println!("[+] External returns handler installed");

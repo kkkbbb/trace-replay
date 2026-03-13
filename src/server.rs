@@ -507,7 +507,7 @@ impl Server {
                 let ext_returns = Rc::new(RefCell::new(ext_returns));
                 self.ext_returns = Some(ext_returns.clone());
                 let emu = self.ensure_emu()?;
-                emu.setup_external_returns_handler(ext_returns)?;
+                emu.setup_external_returns_handler(ext_returns, self.instruction_trace.clone())?;
                 self.ext_returns_loaded = true;
                 Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
             }
