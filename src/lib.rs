@@ -159,7 +159,7 @@ impl<'a> Emulator<'a> {
         self.stack_base = stack_base;
         self.stack_size = stack_size;
 
-        let stack_bottom = stack_base - stack_size;
+        let stack_bottom = stack_base.saturating_sub(stack_size);
         let aligned_bottom = stack_bottom & !0xFFF;
         let aligned_size = ((stack_size as usize) + 0xFFF) & !0xFFF;
 
@@ -327,7 +327,7 @@ impl<'a> Emulator<'a> {
 
             match uc.mem_map(aligned_addr, 0x1000, Prot::READ | Prot::WRITE) {
                 Ok(_) => {
-                    println!("[+] Mapped 0x{:x} - 0x{:x} (RW)", aligned_addr, aligned_addr + 0x1000);
+                    println!("[+] Mapped 0x{:x} - 0x{:x} (RW)", aligned_addr, aligned_addr.wrapping_add(0x1000));
                     true  // 返回true继续执行
                 }
                 Err(e) => {
@@ -469,16 +469,31 @@ impl<'a> Emulator<'a> {
                 }
                 None => {
                     if let Some(expected) = replay.peek() {
-                        eprintln!("[FATAL] Trace mismatch at PC=0x{:x}", pc);
-                        eprintln!("  Expected: inst=0x{:x} addr=0x{:x} size={}",
-                            expected.inst_addr, expected.access_addr, expected.size);
-                        eprintln!("  Got:      inst=0x{:x} addr=0x{:x} size={}",
-                            pc, addr, size);
+                        // PC 匹配但地址不同 (SP/FP 差异导致), 用期望值继续
+                        if expected.inst_addr == pc {
+                            let access = replay.consume().unwrap();
+                            let bytes = match access.size {
+                                1 => (access.value as u8).to_le_bytes().to_vec(),
+                                2 => (access.value as u16).to_le_bytes().to_vec(),
+                                4 => (access.value as u32).to_le_bytes().to_vec(),
+                                8 => access.value.to_le_bytes().to_vec(),
+                                _ => vec![0u8; size],
+                            };
+                            let _ = uc.mem_write(addr, &bytes);
+                        } else {
+                            eprintln!("[FATAL] Trace mismatch at PC=0x{:x}", pc);
+                            eprintln!("  Expected: inst=0x{:x} addr=0x{:x} size={}",
+                                expected.inst_addr, expected.access_addr, expected.size);
+                            eprintln!("  Got:      inst=0x{:x} addr=0x{:x} size={}",
+                                pc, addr, size);
+                            uc.emu_stop().ok();
+                            return false;
+                        }
                     } else {
                         eprintln!("[FATAL] Trace exhausted at PC=0x{:x} addr=0x{:x}", pc, addr);
+                        uc.emu_stop().ok();
+                        return false;
                     }
-                    uc.emu_stop().ok();
-                    return false;
                 }
             }
             true

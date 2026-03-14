@@ -94,11 +94,16 @@ fn main() -> Result<()> {
         }
     };
 
+    let dynamic_regions = load_dynamic_exec_regions(&trace_path)?;
     let mut counter = InstructionReplay::from_file(&trace_path)?;
     let entry = counter.peek()?.ok_or_else(|| anyhow!("instruction trace is empty"))?;
     let mut instruction_count = 0usize;
-    while counter.consume()?.is_some() {
+    let mut dynamic_inst_count = 0usize;
+    while let Some(addr) = counter.consume()? {
         instruction_count += 1;
+        let in_dyn = dynamic_regions.iter().any(|r| addr >= r.start_addr && addr < r.end_addr);
+        if in_dyn { dynamic_inst_count += 1; }
+        println!("  trace[{}]: {:#x}{}", instruction_count, addr, if in_dyn { " <== DYNAMIC" } else { "" });
     }
 
     println!(
@@ -115,13 +120,20 @@ fn main() -> Result<()> {
     let mut emu = Emulator::new_arm64()?;
     emu.load_so(&so_path, base)?;
     if let Some(ctx) = trace_context {
-        let stack_base = ((ctx.sp + 0x1000) + 0xfff) & !0xfff;
+        // QBDI 虚拟栈 SP 可能很小，不适合直接用作 Unicorn 栈
+        let stack_base = if ctx.sp < 0x200000 {
+            0x7000_0000_0000u64
+        } else {
+            ((ctx.sp + 0x1000) + 0xfff) & !0xfff
+        };
         emu.setup_stack(stack_base, 0x200000)?;
         for (idx, value) in ctx.x.iter().copied().enumerate().take(31) {
             let value = if idx == 29 { normalize_tbi_addr(value) } else { value };
             emu.set_reg(reg_from_index(idx)?, value)?;
         }
-        emu.set_reg(RegisterARM64::SP, normalize_tbi_addr(ctx.sp))?;
+        if ctx.sp >= 0x200000 {
+            emu.set_reg(RegisterARM64::SP, normalize_tbi_addr(ctx.sp))?;
+        }
         emu.set_reg(RegisterARM64::PC, ctx.pc)?;
         emu.set_reg(RegisterARM64::NZCV, ctx.nzcv)?;
         emu.set_reg(RegisterARM64::TPIDR_EL0, normalize_tbi_addr(ctx.tpidr_el0))?;
@@ -164,8 +176,12 @@ fn main() -> Result<()> {
         let before = emu.get_reg(RegisterARM64::PC)?;
         let after = emu.step()?;
         let step_num = step + 1;
-        if step_num <= 10 || step_num == instruction_count || step_num % 1000 == 0 {
+        if step_num <= 20 || step_num == instruction_count || step_num % 1000 == 0 {
             println!("[+] step {}: 0x{:x} -> 0x{:x}", step_num, before, after);
+        }
+        if before == after {
+            println!("[!] PC stuck at 0x{:x}, aborting", before);
+            break;
         }
     }
 

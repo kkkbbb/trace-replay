@@ -1,4 +1,6 @@
 [env]
-# CMake and Ninja paths for building unicorn-engine
-CMAKE = "E:/CMAKE/bin/cmake.exe"
-# 需要在命令行设置 PATH 或使用 VS Developer Prompt
+# Windows fallback:
+# CMAKE = "E:/CMAKE/bin/cmake.exe"
+
+# Local Linux CMake path for building unicorn-engine
+CMAKE = "/usr/bin/cmake"
