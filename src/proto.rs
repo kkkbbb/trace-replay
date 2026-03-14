@@ -15,9 +15,9 @@ pub struct MemAccess {
 #[derive(Clone, PartialEq, Message)]
 pub struct ExternalReturn {
     #[prost(uint64, tag = "1")]
-    pub return_addr: u64,     // 返回到的地址（即调用指令的下一条指令）
+    pub return_addr: u64, // 返回到的地址（即调用指令的下一条指令）
     #[prost(uint64, tag = "2")]
-    pub return_value: u64,    // 返回值 (x0)
+    pub return_value: u64, // 返回值 (x0)
 }
 
 #[derive(Clone, PartialEq, Message)]

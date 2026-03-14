@@ -262,10 +262,7 @@ impl MemReplay {
 
     pub fn try_match(&mut self, pc: u64, addr: u64, size: u32) -> Option<MemAccess> {
         let access = self.peek()?;
-        if access.inst_addr == pc
-            && access.access_addr == normalize_tbi_addr(addr)
-            && access.size == size
-        {
+        if access.inst_addr == pc && access.access_addr == normalize_tbi_addr(addr) && access.size == size {
             self.consume()
         } else {
             None
