@@ -13,7 +13,8 @@ pub mod trace;
 
 pub use trace::{
     load_dynamic_exec_regions, load_trace_context, DynamicExecRegion, ExternalReturnsReplay,
-    InstructionReplay, MemReplay, TraceContext, TraceReader,
+    InstructionReplay, MemReplay, TraceBundleMetadata, TraceContext, TraceReader,
+    load_trace_bundle_metadata,
 };
 
 /// 内存访问记录

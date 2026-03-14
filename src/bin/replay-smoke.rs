@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Result};
 use replay::{
-    load_dynamic_exec_regions, load_trace_context, Emulator, ExternalReturnsReplay,
-    InstructionReplay, MemAccessHistory, MemReplay, Prot,
+    load_dynamic_exec_regions, load_trace_bundle_metadata, load_trace_context, Emulator,
+    ExternalReturnsReplay, InstructionReplay, MemAccessHistory, MemReplay, Prot,
+    TraceBundleMetadata,
 };
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use unicorn_engine::RegisterARM64;
 
@@ -43,16 +45,54 @@ fn q_reg_from_index(index: usize) -> Result<RegisterARM64> {
     Ok(unsafe { std::mem::transmute::<u32, RegisterARM64>(index as u32 + RegisterARM64::Q0 as u32) })
 }
 
+fn resolve_module_path(trace_path: &str, meta: &TraceBundleMetadata) -> Result<String> {
+    let candidate = PathBuf::from(&meta.module_path);
+    if candidate.exists() {
+        return Ok(candidate.to_string_lossy().into_owned());
+    }
+
+    let module_name = Path::new(&meta.module_path)
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid module_path in trace metadata: {}", meta.module_path))?;
+    let sibling = Path::new(trace_path)
+        .parent()
+        .ok_or_else(|| anyhow!("trace path has no parent: {}", trace_path))?
+        .join(module_name);
+    if sibling.exists() {
+        return Ok(sibling.to_string_lossy().into_owned());
+    }
+
+    Err(anyhow!(
+        "trace bundle metadata refers to module '{}', but it was not found at '{}' or '{}'",
+        module_name.to_string_lossy(),
+        meta.module_path,
+        sibling.display()
+    ))
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let so_path = args.next().ok_or_else(|| anyhow!("usage: replay-smoke <so> <trace> <base_hex>"))?;
-    let trace_path =
-        args.next().ok_or_else(|| anyhow!("usage: replay-smoke <so> <trace> <base_hex>"))?;
-    let base = parse_hex(
-        &args
-            .next()
-            .ok_or_else(|| anyhow!("usage: replay-smoke <so> <trace> <base_hex>"))?,
-    )?;
+    let first = args.next().ok_or_else(|| anyhow!(
+        "usage: replay-smoke <trace> | replay-smoke <so> <trace> <base_hex>"
+    ))?;
+    let second = args.next();
+    let third = args.next();
+
+    let (so_path, trace_path, base) = match (second, third) {
+        (None, None) => {
+            let trace_path = first;
+            let meta = load_trace_bundle_metadata(&trace_path)?
+                .ok_or_else(|| anyhow!("trace bundle metadata missing; use replay-smoke <so> <trace> <base_hex>"))?;
+            let so_path = resolve_module_path(&trace_path, &meta)?;
+            (so_path, trace_path, meta.module_base)
+        }
+        (Some(trace_path), Some(base_hex)) => (first, trace_path, parse_hex(&base_hex)?),
+        _ => {
+            return Err(anyhow!(
+                "usage: replay-smoke <trace> | replay-smoke <so> <trace> <base_hex>"
+            ));
+        }
+    };
 
     let mut counter = InstructionReplay::from_file(&trace_path)?;
     let entry = counter.peek()?.ok_or_else(|| anyhow!("instruction trace is empty"))?;

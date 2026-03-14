@@ -13,7 +13,7 @@ fn normalize_tbi_addr(addr: u64) -> u64 {
 
 #[derive(Clone, PartialEq, Message)]
 struct TraceBundleEvent {
-    #[prost(oneof = "TraceBundleEventKind", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "TraceBundleEventKind", tags = "1, 2, 3, 4, 5, 6")]
     kind: Option<TraceBundleEventKind>,
 }
 
@@ -29,6 +29,8 @@ enum TraceBundleEventKind {
     DynamicExecChunk(DynamicExecChunk),
     #[prost(message, tag = "5")]
     TraceContext(TraceContext),
+    #[prost(message, tag = "6")]
+    TraceBundleMetadata(TraceBundleMetadata),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -65,6 +67,14 @@ pub struct TraceContext {
     pub fpcr: u64,
     #[prost(uint64, tag = "8")]
     pub fpsr: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TraceBundleMetadata {
+    #[prost(string, tag = "1")]
+    pub module_path: String,
+    #[prost(uint64, tag = "2")]
+    pub module_base: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +166,15 @@ impl BundleReader {
         }
         Ok(None)
     }
+
+    fn read_trace_bundle_metadata(&mut self) -> Result<Option<TraceBundleMetadata>> {
+        while let Some(event) = self.read_next_event()? {
+            if let Some(TraceBundleEventKind::TraceBundleMetadata(meta)) = event.kind {
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub fn load_dynamic_exec_regions(path: &str) -> Result<Vec<DynamicExecRegion>> {
@@ -196,6 +215,11 @@ pub fn load_dynamic_exec_regions(path: &str) -> Result<Vec<DynamicExecRegion>> {
 pub fn load_trace_context(path: &str) -> Result<Option<TraceContext>> {
     let mut reader = BundleReader::open(path)?;
     reader.read_trace_context()
+}
+
+pub fn load_trace_bundle_metadata(path: &str) -> Result<Option<TraceBundleMetadata>> {
+    let mut reader = BundleReader::open(path)?;
+    reader.read_trace_bundle_metadata()
 }
 
 pub struct TraceReader {

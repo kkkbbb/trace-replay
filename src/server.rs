@@ -3,12 +3,14 @@ use bytes::BytesMut;
 use clap::Parser;
 use prost::Message;
 use replay::{
-    load_dynamic_exec_regions, load_trace_context, proto::*, Emulator, ExternalReturnsReplay,
-    InstructionReplay, MemAccessHistory, MemReplay, Prot,
+    load_dynamic_exec_regions, load_trace_bundle_metadata, load_trace_context, proto::*,
+    Emulator, ExternalReturnsReplay, InstructionReplay, MemAccessHistory, MemReplay, Prot,
+    TraceBundleMetadata,
 };
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use unicorn_engine::RegisterARM64;
 
@@ -99,6 +101,32 @@ fn restore_trace_context(emu: &mut Emulator<'static>, ctx: &replay::TraceContext
     emu.set_reg(RegisterARM64::FPCR, ctx.fpcr)?;
     emu.set_reg(RegisterARM64::FPSR, ctx.fpsr)?;
     Ok(())
+}
+
+fn resolve_module_path(trace_path: &str, meta: &TraceBundleMetadata) -> Result<String> {
+    let candidate = PathBuf::from(&meta.module_path);
+    if candidate.exists() {
+        return Ok(candidate.to_string_lossy().into_owned());
+    }
+
+    let module_name = Path::new(&meta.module_path)
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid module_path in trace metadata: {}", meta.module_path))?;
+
+    let bundle_dir = Path::new(trace_path)
+        .parent()
+        .ok_or_else(|| anyhow!("trace path has no parent: {}", trace_path))?;
+    let sibling = bundle_dir.join(module_name);
+    if sibling.exists() {
+        return Ok(sibling.to_string_lossy().into_owned());
+    }
+
+    Err(anyhow!(
+        "trace bundle metadata refers to module '{}', but it was not found at '{}' or '{}'",
+        module_name.to_string_lossy(),
+        meta.module_path,
+        sibling.display()
+    ))
 }
 
 fn prot_from_u32(p: u32) -> Prot {
@@ -424,6 +452,7 @@ impl Server {
             }
             Command::LoadTrace => {
                 let r = req.load_trace.ok_or_else(|| anyhow!("Missing load_trace"))?;
+                let trace_metadata = load_trace_bundle_metadata(&r.path)?;
                 let dynamic_exec_regions = load_dynamic_exec_regions(&r.path)?;
                 let trace_context = load_trace_context(&r.path)?;
                 let replay = MemReplay::from_file(&r.path)?;
@@ -441,6 +470,26 @@ impl Server {
                 // 创建内存访问历史记录
                 let history = Rc::new(RefCell::new(MemAccessHistory::new()));
                 self.mem_history = Some(history.clone());
+
+                let autoload = if !self.so_loaded {
+                    trace_metadata
+                        .as_ref()
+                        .map(|meta| resolve_module_path(&r.path, meta).map(|path| (path, meta.module_base)))
+                        .transpose()?
+                } else {
+                    None
+                };
+
+                if let Some((module_path, module_base)) = &autoload {
+                    let emu = self.ensure_emu()?;
+                    emu.load_so(module_path, *module_base)?;
+                    self.so_base = *module_base;
+                    self.so_loaded = true;
+                    println!(
+                        "[+] Auto-loaded SO from trace metadata: {} @ 0x{:X}",
+                        module_path, module_base
+                    );
+                }
 
                 let emu = self.ensure_emu()?;
                 if let Some(ctx) = trace_context {
@@ -471,7 +520,7 @@ impl Server {
                 }
                 emu.setup_mem_replay(replay, history.clone())?;
                 emu.setup_mem_write_tracking(history)?;
-                emu.setup_external_returns_handler(ext_returns, instruction_trace.clone())?;
+                emu.setup_external_returns_handler(ext_returns, Some(inst_trace.clone()))?;
                 emu.setup_instruction_trace(inst_trace)?;
 
                 self.trace_loaded = true;
