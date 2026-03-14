@@ -28,7 +28,7 @@ class RunToActionHandler(idaapi.action_handler_t):
             print("[-] Invalid address")
             return 1
 
-        target_addr = ea + client.so_base
+        target_addr = client.ida_to_server(ea)
         print(f"[*] Running to 0x{target_addr:X} (IDA EA: 0x{ea:X})")
 
         result, err = client.run_to(target_addr, max_steps=100000)
@@ -48,13 +48,13 @@ class RunToActionHandler(idaapi.action_handler_t):
             if stop_reason:
                 print(f"    Reason: {stop_reason}")
 
-        final_ea = final_pc - client.so_base
+        final_ea = client.server_to_ida(final_pc)
         highlight_ea(final_ea)
 
         if client.inst_trace_loaded:
             addresses, _ = client.get_upcoming_instructions(5)
             if addresses:
-                highlight_upcoming(addresses, client.so_base)
+                highlight_upcoming(addresses)
 
         client.notify('run_to', result)
 

@@ -16,80 +16,140 @@ from .client import EmuClient, RegId
 from .highlight import highlight_ea, highlight_upcoming, highlight_history_ea, clear_history_highlight
 
 
-def sync_dynamic_regions_to_ida(client, log_func=None):
-    """Fetch dynamic exec regions from server and create IDA segments with their data."""
+def rebase_ida_to(so_base, log_func=None):
+    """Rebase IDA database so that addresses match the server's absolute addresses."""
     import idaapi
-    import ida_segment
 
     def log(msg):
         if log_func:
             log_func(msg)
         print(msg)
 
-    regions, err = client.get_dynamic_regions()
-    if err:
-        log(f"[-] Failed to get dynamic regions: {err}")
-        return
-    if not regions:
-        log("[*] No dynamic exec regions to sync")
+    if so_base == 0:
+        log("[*] so_base is 0, no rebase needed")
         return
 
-    for region in regions:
-        start = region['start_addr']
-        end = region['end_addr']
-        perm = region['perm']
-        path = region['path']
-        data = region['data']
-        size = end - start
+    current_base = idaapi.get_imagebase()
+    if current_base == so_base:
+        log(f"[*] Already rebased to 0x{so_base:X}")
+        return
 
-        seg_name = path if path else f"dyn_{start:X}"
-        # Use last component of path as segment name
-        if '/' in seg_name:
-            seg_name = seg_name.rsplit('/', 1)[-1]
-        # Truncate long names
-        if len(seg_name) > 30:
-            seg_name = seg_name[:27] + "..."
+    delta = so_base - current_base
+    log(f"[*] Rebasing IDA: 0x{current_base:X} -> 0x{so_base:X} (delta=0x{delta:X})")
 
-        # Check if segment already exists at this address
-        existing = ida_segment.getseg(start)
-        if existing and ida_segment.get_segm_start(existing) == start:
-            log(f"[*] Segment already exists at 0x{start:X}, skipping")
-            continue
-
-        # Create the segment
-        seg = idaapi.segment_t()
-        seg.start_ea = start
-        seg.end_ea = end
-        seg.align = idaapi.saRelByte
-        seg.comb = idaapi.scPub
-        seg.bitness = 2  # 64-bit
-
-        # Set permissions
-        seg.perm = 0
-        if perm & 1:
-            seg.perm |= idaapi.SFL_READ if hasattr(idaapi, 'SFL_READ') else ida_segment.SFL_LOADER
-        if perm & 2:
-            seg.perm |= 0  # write flag handled below
-        if perm & 4:
-            seg.type = idaapi.SEG_CODE
+    try:
+        result = idaapi.rebase_program(delta, idaapi.MSF_FIXONCE)
+        if result == 0:
+            log(f"[+] Rebase OK")
         else:
-            seg.type = idaapi.SEG_DATA
+            log(f"[-] Rebase failed (code {result})")
+    except Exception as e:
+        log(f"[-] Rebase exception: {e}")
 
-        ok = idaapi.add_segm_ex(seg, seg_name, "CODE" if perm & 4 else "DATA", idaapi.ADDSEG_OR_DIE | idaapi.ADDSEG_NOSREG)
-        if not ok:
-            log(f"[-] Failed to create segment '{seg_name}' at 0x{start:X}-0x{end:X}")
+
+def _create_ida_segment(start, end, perm, seg_name, data, log):
+    """Create a single IDA segment with data. Returns True on success.
+
+    Does NOT call auto_mark_range to avoid undo buffer overflow.
+    """
+    import idaapi
+    import ida_segment
+
+    existing = ida_segment.getseg(start)
+    if existing and existing.start_ea == start:
+        return False
+
+    size = end - start
+
+    seg = idaapi.segment_t()
+    seg.start_ea = start
+    seg.end_ea = end
+    seg.align = idaapi.saRelByte
+    seg.comb = idaapi.scPub
+    seg.bitness = 2  # 64-bit
+
+    if perm & 4:
+        seg.type = idaapi.SEG_CODE
+    else:
+        seg.type = idaapi.SEG_DATA
+
+    seg_class = "CODE" if perm & 4 else "DATA"
+    ok = idaapi.add_segm_ex(seg, seg_name, seg_class, idaapi.ADDSEG_NOSREG)
+    if not ok:
+        log(f"[-] Failed to create segment '{seg_name}' at 0x{start:X}-0x{end:X}")
+        return False
+
+    if data and len(data) > 0:
+        idaapi.put_bytes(start, data)
+
+    # NOT calling auto_mark_range here to avoid undo buffer overflow.
+    # User navigates to the segment and IDA will disassemble on demand,
+    # or user presses 'C' to create code.
+
+    log(f"[+] Created segment '{seg_name}': 0x{start:X}-0x{end:X} (size=0x{size:X}, "
+        f"perm={'R' if perm & 1 else '-'}{'W' if perm & 2 else '-'}{'X' if perm & 4 else '-'})")
+    return True
+
+
+
+def sync_server_regions_to_ida(client, log_func=None):
+    """Sync all memory regions from server to IDA that IDA doesn't already have.
+
+    Uses mem_maps() to list regions, then read_mem() per region.
+    After rebase, all addresses are absolute - no translation needed.
+    """
+    import ida_segment
+
+    MAX_REGION_SIZE = 0x10000000  # 256MB max per region
+
+    def log(msg):
+        if log_func:
+            log_func(msg)
+        print(msg)
+
+    regions, err = client.mem_maps()
+    if err:
+        log(f"[-] Failed to get mem_maps: {err}")
+        return
+
+    if not regions:
+        log("[*] No memory regions on server")
+        return
+
+    log(f"[*] Server has {len(regions)} memory regions")
+    created = 0
+
+    for begin, end, perm in regions:
+        size = end - begin
+        if size <= 0 or size > MAX_REGION_SIZE:
+            log(f"[*] Skip 0x{begin:X}-0x{end:X} (size 0x{size:X} too large)")
             continue
 
-        # Write data bytes into the segment
-        if data and len(data) > 0:
-            idaapi.put_bytes(start, data)
+        # Skip if IDA already has a segment at this start address
+        existing = ida_segment.getseg(begin)
+        if existing:
+            continue
 
-        # If executable, mark as code
-        if perm & 4:
-            # Auto-analyze the region
-            idaapi.auto_mark_range(start, end, idaapi.AU_CODE)
+        perm_str = f"{'R' if perm & 1 else '-'}{'W' if perm & 2 else '-'}{'X' if perm & 4 else '-'}"
+        seg_name = f"emu_{begin:X}"
 
-        log(f"[+] Created segment '{seg_name}': 0x{start:X}-0x{end:X} (size=0x{size:X}, perm={'R' if perm & 1 else '-'}{'W' if perm & 2 else '-'}{'X' if perm & 4 else '-'})")
+        # Read data from server
+        data = None
+        try:
+            data, read_err = client.read_mem(begin, size)
+            if read_err:
+                log(f"[!] read_mem 0x{begin:X} failed: {read_err}")
+                data = None
+        except Exception as e:
+            log(f"[!] read_mem 0x{begin:X} exception: {e}")
+
+        if _create_ida_segment(begin, end, perm, seg_name, data, log):
+            created += 1
+
+    if created > 0:
+        log(f"[+] Synced {created} new region(s) to IDA")
+    else:
+        log("[*] No new regions to sync (all already in IDA)")
 
 
 class MemHistoryDialog(QDialog):
@@ -201,7 +261,7 @@ class MemHistoryDialog(QDialog):
         if pc_item:
             try:
                 pc = int(pc_item.text(), 16)
-                ida_ea = pc - self.client.so_base
+                ida_ea = self.client.server_to_ida(pc)
                 highlight_history_ea(ida_ea)
             except ValueError:
                 pass
@@ -369,8 +429,17 @@ class EmuSetupDialog(QDialog):
                     self.so_base_input.setText(f"0x{self.client.so_base:X}")
                 if self.client.stack_setup:
                     self.log("  Stack setup: Yes")
+                if self.client.so_loaded:
+                    try:
+                        rebase_ida_to(self.client.so_base, self.log)
+                    except Exception as e:
+                        self.log(f"[-] Rebase error: {e}")
                 if self.client.trace_loaded:
                     self.log("  Trace loaded: Yes")
+                    try:
+                        sync_server_regions_to_ida(self.client, self.log)
+                    except Exception as e:
+                        self.log(f"[-] Sync error: {e}")
             else:
                 QMessageBox.warning(self, "Error", f"Connection failed: {msg}")
 
@@ -405,6 +474,7 @@ class EmuSetupDialog(QDialog):
         success, msg = self.client.load_so(path, base)
         if success:
             self.log(f"Loaded SO at 0x{base:X}")
+            rebase_ida_to(base, self.log)
         else:
             QMessageBox.warning(self, "Error", f"Load failed: {msg}")
 
@@ -451,7 +521,7 @@ class EmuSetupDialog(QDialog):
         success, msg = self.client.write_reg(RegId.PC, entry)
         if success:
             self.log(f"Entry set to 0x{entry:X}")
-            highlight_ea(entry - self.client.so_base)
+            highlight_ea(self.client.server_to_ida(entry))
         else:
             QMessageBox.warning(self, "Error", f"Set entry failed: {msg}")
 
@@ -468,8 +538,14 @@ class EmuSetupDialog(QDialog):
         success, msg = self.client.load_trace(path)
         if success:
             self.log(f"Loaded trace bundle: {path}")
-            # Sync dynamic exec regions to IDA segments
-            sync_dynamic_regions_to_ida(self.client, self.log)
+            try:
+                rebase_ida_to(self.client.so_base, self.log)
+            except Exception as e:
+                self.log(f"[-] Rebase error: {e}")
+            try:
+                sync_server_regions_to_ida(self.client, self.log)
+            except Exception as e:
+                self.log(f"[-] Sync error: {e}")
             self.refresh_upcoming_highlights()
         else:
             QMessageBox.warning(self, "Error", f"Load failed: {msg}")
@@ -484,7 +560,7 @@ class EmuSetupDialog(QDialog):
 
         addresses, err = self.client.get_upcoming_instructions(5)
         if not err and addresses:
-            highlight_upcoming(addresses, self.client.so_base)
+            highlight_upcoming(addresses)
             self.log(f"Upcoming: {', '.join(f'0x{a:X}' for a in addresses)}")
 
     def open_views(self):

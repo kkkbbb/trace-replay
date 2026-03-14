@@ -16,7 +16,7 @@ from PySide6.QtGui import QFont, QColor, QFontMetrics
 
 from .client import EmuClient, RegId
 from .highlight import highlight_ea, highlight_upcoming
-from .dialogs import MemHistoryDialog
+from .dialogs import MemHistoryDialog, sync_server_regions_to_ida
 
 
 class WheelEventFilter(QObject):
@@ -123,6 +123,8 @@ class EmuRegForm(idaapi.PluginForm):
             if event == 'run_to' and data:
                 self.step_count += data.get('steps_executed', 0)
                 self.step_label.setText(str(self.step_count))
+                # Sync any new memory regions created during run_to
+                sync_server_regions_to_ida(self.client)
         elif event == 'reset':
             self.step_count = 0
             self.step_label.setText("0")
@@ -140,7 +142,7 @@ class EmuRegForm(idaapi.PluginForm):
             return
 
         if pc:
-            ida_ea = pc - self.client.so_base
+            ida_ea = self.client.server_to_ida(pc)
             highlight_ea(ida_ea)
             print(f"[*] Jumped to PC: 0x{pc:X} (IDA EA: 0x{ida_ea:X})")
 
@@ -157,7 +159,7 @@ class EmuRegForm(idaapi.PluginForm):
             self.refresh_regs()
             pc, err = self.client.read_reg(RegId.PC)
             if not err and pc:
-                highlight_ea(pc - self.client.so_base)
+                highlight_ea(self.client.server_to_ida(pc))
             print("[+] Emulator reset")
         else:
             print(f"[-] Reset failed: {msg}")
@@ -170,7 +172,7 @@ class EmuRegForm(idaapi.PluginForm):
         if success:
             self.step_count += 1
             self.step_label.setText(str(self.step_count))
-            ida_ea = result - self.client.so_base
+            ida_ea = self.client.server_to_ida(result)
             highlight_ea(ida_ea)
             self.refresh_regs()
             self.refresh_upcoming_highlights()
@@ -184,7 +186,7 @@ class EmuRegForm(idaapi.PluginForm):
 
         addresses, err = self.client.get_upcoming_instructions(5)
         if not err and addresses:
-            highlight_upcoming(addresses, self.client.so_base)
+            highlight_upcoming(addresses)
 
     def on_step_n(self):
         if not self.client.connected:
@@ -202,10 +204,12 @@ class EmuRegForm(idaapi.PluginForm):
 
         pc, err = self.client.read_reg(RegId.PC)
         if not err and pc:
-            highlight_ea(pc - self.client.so_base)
+            highlight_ea(self.client.server_to_ida(pc))
 
         self.refresh_regs()
         self.refresh_upcoming_highlights()
+        # Sync regions that may have been auto-mapped during stepping
+        sync_server_regions_to_ida(self.client)
 
     def refresh_regs(self):
         if not self.client.connected:
@@ -405,17 +409,14 @@ class EmuMemForm(idaapi.PluginForm):
 
     def refresh_mem_maps(self):
         if not self.client.connected:
-            print("[MemForm] Not connected")
             return
 
         regions, err = self.client.mem_maps()
-        print(f"[MemForm] mem_maps returned: regions={regions}, err={err}")
         if err:
             self.mem_regions = []
             return
 
         self.mem_regions = sorted(regions, key=lambda r: r[0])
-        print(f"[MemForm] mem_regions: {[(hex(b), hex(e), p) for b, e, p in self.mem_regions]}")
         if self.view_addr:
             self.update_current_region()
 

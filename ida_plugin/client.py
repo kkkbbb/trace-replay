@@ -68,6 +68,14 @@ class EmuClient:
         self.inst_trace_loaded = False
         self.callbacks = []
 
+    def server_to_ida(self, addr):
+        """After rebase, server address == IDA EA."""
+        return addr
+
+    def ida_to_server(self, ea):
+        """After rebase, IDA EA == server address."""
+        return ea
+
     def add_callback(self, cb):
         if cb not in self.callbacks:
             self.callbacks.append(cb)
@@ -293,24 +301,19 @@ class EmuClient:
 
         resp_data, err = self._send_request(req)
         if err:
-            print(f"[mem_maps] send error: {err}")
             return None, err
 
         fields = decode_message(resp_data)
-        print(f"[mem_maps] response fields: {fields}")
         success = fields.get(1, 0) == 1
         error = fields.get(2, b'').decode('utf-8') if isinstance(fields.get(2), bytes) else ''
 
         if not success:
-            print(f"[mem_maps] server error: {error}")
             return None, error
 
         maps_resp = fields.get(13, b'')
-        print(f"[mem_maps] maps_resp (tag 13): {maps_resp.hex() if maps_resp else 'empty'}")
         regions = []
         if maps_resp:
             regions = self._parse_regions(maps_resp)
-            print(f"[mem_maps] parsed regions: {regions}")
         return regions, None
 
     def get_info(self):

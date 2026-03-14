@@ -30,12 +30,11 @@ def highlight_ea(ea):
     idc.jumpto(ea)
 
 
-def highlight_upcoming(addresses, so_base):
+def highlight_upcoming(addresses):
     """Highlight upcoming instructions in blue.
 
     Args:
-        addresses: List of absolute PC addresses
-        so_base: SO base address to convert to IDA EA
+        addresses: List of absolute PC addresses (== IDA EA after rebase)
     """
     global PREV_UPCOMING_EAS
 
@@ -46,8 +45,7 @@ def highlight_upcoming(addresses, so_base):
 
     # Set new upcoming highlights
     PREV_UPCOMING_EAS = []
-    for addr in addresses:
-        ea = addr - so_base
+    for ea in addresses:
         if ea != PREV_HIGHLIGHT_EA:
             ida_nalt.set_item_color(ea, UPCOMING_COLOR)
             PREV_UPCOMING_EAS.append(ea)
