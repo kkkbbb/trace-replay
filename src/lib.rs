@@ -1,29 +1,29 @@
 use anyhow::{anyhow, Result};
-use goblin::elf::{Elf, program_header::PT_LOAD};
-use unicorn_engine::{Unicorn, RegisterARM64};
+use goblin::elf::{program_header::PT_LOAD, Elf};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::rc::Rc;
 use unicorn_engine::unicorn_const::{Arch, Mode};
 pub use unicorn_engine::Prot;
-use std::fs;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::collections::HashMap;
+use unicorn_engine::{RegisterARM64, Unicorn};
 
 pub mod proto;
 pub mod trace;
 
 pub use trace::{
-    load_dynamic_exec_regions, load_trace_context, DynamicExecRegion, ExternalReturnsReplay,
-    InstructionReplay, MemReplay, TraceBundleMetadata, TraceContext, TraceReader,
-    load_trace_bundle_metadata,
+    load_dynamic_exec_regions, load_trace_bundle_metadata, load_trace_context, DynamicExecRegion,
+    ExternalReturnsReplay, InstructionReplay, MemReplay, TraceBundleMetadata, TraceContext,
+    TraceReader,
 };
 
 /// 内存访问记录
 #[derive(Clone, Debug)]
 pub struct MemAccessRecord {
-    pub pc: u64,      // 执行访问的指令地址
-    pub addr: u64,    // 被访问的内存地址
-    pub value: u64,   // 读取或写入的值
-    pub size: u32,    // 访问大小 (1, 2, 4, 8)
+    pub pc: u64,    // 执行访问的指令地址
+    pub addr: u64,  // 被访问的内存地址
+    pub value: u64, // 读取或写入的值
+    pub size: u32,  // 访问大小 (1, 2, 4, 8)
 }
 
 /// 内存访问历史记录存储
@@ -43,12 +43,22 @@ impl MemAccessHistory {
     }
 
     pub fn record_read(&mut self, pc: u64, addr: u64, value: u64, size: u32) {
-        let record = MemAccessRecord { pc, addr, value, size };
+        let record = MemAccessRecord {
+            pc,
+            addr,
+            value,
+            size,
+        };
         self.read_history.entry(addr).or_default().push(record);
     }
 
     pub fn record_write(&mut self, pc: u64, addr: u64, value: u64, size: u32) {
-        let record = MemAccessRecord { pc, addr, value, size };
+        let record = MemAccessRecord {
+            pc,
+            addr,
+            value,
+            size,
+        };
         self.write_history.entry(addr).or_default().push(record);
     }
 
@@ -72,7 +82,11 @@ impl MemAccessHistory {
 
     /// 查找覆盖目标地址的记录
     /// 遍历历史记录，找到 record.addr <= target_addr < record.addr + record.size 的记录
-    fn find_covering_records(&self, history: &HashMap<u64, Vec<MemAccessRecord>>, target_addr: u64) -> Vec<MemAccessRecord> {
+    fn find_covering_records(
+        &self,
+        history: &HashMap<u64, Vec<MemAccessRecord>>,
+        target_addr: u64,
+    ) -> Vec<MemAccessRecord> {
         let mut result = Vec::new();
 
         // 遍历所有记录，查找覆盖目标地址的
@@ -130,24 +144,40 @@ impl<'a> Emulator<'a> {
                 let file_size = ph.p_filesz as usize;
 
                 let aligned_addr = seg_addr & !0xFFF;
-                let aligned_size = (((seg_addr - aligned_addr) + seg_size as u64 + 0xFFF) & !0xFFF) as usize;
+                let aligned_size =
+                    (((seg_addr - aligned_addr) + seg_size as u64 + 0xFFF) & !0xFFF) as usize;
 
                 let mut perm = Prot::NONE;
-                if ph.p_flags & 0x1 != 0 { perm |= Prot::EXEC; }
-                if ph.p_flags & 0x2 != 0 { perm |= Prot::WRITE; }
-                if ph.p_flags & 0x4 != 0 { perm |= Prot::READ; }
+                if ph.p_flags & 0x1 != 0 {
+                    perm |= Prot::EXEC;
+                }
+                if ph.p_flags & 0x2 != 0 {
+                    perm |= Prot::WRITE;
+                }
+                if ph.p_flags & 0x4 != 0 {
+                    perm |= Prot::READ;
+                }
 
-                self.uc.mem_map(aligned_addr, aligned_size as u64, perm)
-                    .map_err(|e| anyhow!("Failed to map memory at 0x{:x}: {:?}", aligned_addr, e))?;
+                self.uc
+                    .mem_map(aligned_addr, aligned_size as u64, perm)
+                    .map_err(|e| {
+                        anyhow!("Failed to map memory at 0x{:x}: {:?}", aligned_addr, e)
+                    })?;
 
                 if file_size > 0 {
                     let seg_data = &data[file_offset..file_offset + file_size];
-                    self.uc.mem_write(seg_addr, seg_data)
+                    self.uc
+                        .mem_write(seg_addr, seg_data)
                         .map_err(|e| anyhow!("Failed to write segment data: {:?}", e))?;
                 }
 
-                println!("[+] Loaded segment: 0x{:016x} - 0x{:016x} (size: 0x{:x}, perm: {:?})",
-                    seg_addr, seg_addr + seg_size as u64, seg_size, perm);
+                println!(
+                    "[+] Loaded segment: 0x{:016x} - 0x{:016x} (size: 0x{:x}, perm: {:?})",
+                    seg_addr,
+                    seg_addr + seg_size as u64,
+                    seg_size,
+                    perm
+                );
             }
         }
 
@@ -163,37 +193,49 @@ impl<'a> Emulator<'a> {
         let aligned_bottom = stack_bottom & !0xFFF;
         let aligned_size = ((stack_size as usize) + 0xFFF) & !0xFFF;
 
-        self.uc.mem_map(aligned_bottom, aligned_size as u64, Prot::READ | Prot::WRITE)
+        self.uc
+            .mem_map(
+                aligned_bottom,
+                aligned_size as u64,
+                Prot::READ | Prot::WRITE,
+            )
             .map_err(|e| anyhow!("Failed to map stack memory: {:?}", e))?;
 
-        self.uc.reg_write(RegisterARM64::SP, stack_base-0x80)
+        self.uc
+            .reg_write(RegisterARM64::SP, stack_base - 0x80)
             .map_err(|e| anyhow!("Failed to set SP: {:?}", e))?;
 
-        println!("[+] Stack setup: 0x{:016x} - 0x{:016x} (size: 0x{:x})",
-            stack_bottom, stack_base, stack_size);
+        println!(
+            "[+] Stack setup: 0x{:016x} - 0x{:016x} (size: 0x{:x})",
+            stack_bottom, stack_base, stack_size
+        );
         println!("[+] SP = 0x{:016x}", stack_base);
 
         Ok(())
     }
 
     pub fn set_reg(&mut self, reg: RegisterARM64, value: u64) -> Result<()> {
-        self.uc.reg_write(reg, value)
+        self.uc
+            .reg_write(reg, value)
             .map_err(|e| anyhow!("Failed to set register: {:?}", e))?;
         Ok(())
     }
 
     pub fn get_reg(&self, reg: RegisterARM64) -> Result<u64> {
-        self.uc.reg_read(reg)
+        self.uc
+            .reg_read(reg)
             .map_err(|e| anyhow!("Failed to read register: {:?}", e))
     }
 
     pub fn mem_write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        self.uc.mem_write(addr, data)
+        self.uc
+            .mem_write(addr, data)
             .map_err(|e| anyhow!("Failed to write memory: {:?}", e))
     }
 
     pub fn mem_read(&self, addr: u64, size: usize) -> Result<Vec<u8>> {
-        self.uc.mem_read_as_vec(addr, size)
+        self.uc
+            .mem_read_as_vec(addr, size)
             .map_err(|e| anyhow!("Failed to read memory: {:?}", e))
     }
 
@@ -201,14 +243,16 @@ impl<'a> Emulator<'a> {
         let aligned_addr = addr & !0xFFF;
         let aligned_size = (size + 0xFFF) & !0xFFF;
 
-        self.uc.mem_map(aligned_addr, aligned_size as u64, perm)
+        self.uc
+            .mem_map(aligned_addr, aligned_size as u64, perm)
             .map_err(|e| anyhow!("Failed to map memory: {:?}", e))
     }
 
     pub fn emulate(&mut self, entry: u64, end: u64, timeout: u64, count: usize) -> Result<()> {
         println!("[*] Starting emulation at 0x{:016x}", entry);
 
-        self.uc.emu_start(entry, end, timeout, count)
+        self.uc
+            .emu_start(entry, end, timeout, count)
             .map_err(|e| anyhow!("Emulation error: {:?}", e))?;
 
         println!("[+] Emulation finished");
@@ -216,7 +260,9 @@ impl<'a> Emulator<'a> {
     }
 
     pub fn step(&mut self) -> Result<u64> {
-        let pc = self.uc.reg_read(RegisterARM64::PC)
+        let pc = self
+            .uc
+            .reg_read(RegisterARM64::PC)
             .map_err(|e| anyhow!("Failed to read PC: {:?}", e))?;
 
         // 忽略 emu_start 的错误，因为 hook 可能已经处理了 (如 external call)
@@ -224,18 +270,25 @@ impl<'a> Emulator<'a> {
         let _ = self.uc.emu_start(pc, 0, 0, 1);
 
         // 总是读取当前 PC，即使 emu_start 返回错误
-        self.uc.reg_read(RegisterARM64::PC)
+        self.uc
+            .reg_read(RegisterARM64::PC)
             .map_err(|e| anyhow!("Failed to read PC: {:?}", e))
     }
 
     /// 执行到目标地址，忽略 hook 引起的错误（如 external call）
     /// 返回 (final_pc, steps_executed)
     pub fn emulate_to(&mut self, target: u64, max_count: usize) -> Result<(u64, u64)> {
-        let max = if max_count == 0 { usize::MAX } else { max_count };
+        let max = if max_count == 0 {
+            usize::MAX
+        } else {
+            max_count
+        };
         let mut count: u64 = 0;
 
         loop {
-            let pc = self.uc.reg_read(RegisterARM64::PC)
+            let pc = self
+                .uc
+                .reg_read(RegisterARM64::PC)
                 .map_err(|e| anyhow!("Failed to read PC: {:?}", e))?;
 
             if pc == target {
@@ -250,7 +303,9 @@ impl<'a> Emulator<'a> {
             let _ = self.uc.emu_start(pc, target, 0, 1);
             count += 1;
 
-            let new_pc = self.uc.reg_read(RegisterARM64::PC)
+            let new_pc = self
+                .uc
+                .reg_read(RegisterARM64::PC)
                 .map_err(|e| anyhow!("Failed to read PC: {:?}", e))?;
 
             // 检测 stuck
@@ -264,7 +319,8 @@ impl<'a> Emulator<'a> {
     where
         F: FnMut(&mut Unicorn<'_, ()>, u64, u32) + 'a,
     {
-        self.uc.add_code_hook(begin, end, callback)
+        self.uc
+            .add_code_hook(begin, end, callback)
             .map_err(|e| anyhow!("Failed to add code hook: {:?}", e))?;
         Ok(())
     }
@@ -277,9 +333,17 @@ impl<'a> Emulator<'a> {
         callback: F,
     ) -> Result<()>
     where
-        F: FnMut(&mut Unicorn<'_, ()>, unicorn_engine::unicorn_const::MemType, u64, usize, i64) -> bool + 'a,
+        F: FnMut(
+                &mut Unicorn<'_, ()>,
+                unicorn_engine::unicorn_const::MemType,
+                u64,
+                usize,
+                i64,
+            ) -> bool
+            + 'a,
     {
-        self.uc.add_mem_hook(hook_type, begin, end, callback)
+        self.uc
+            .add_mem_hook(hook_type, begin, end, callback)
             .map_err(|e| anyhow!("Failed to add mem hook: {:?}", e))?;
         Ok(())
     }
@@ -293,9 +357,11 @@ impl<'a> Emulator<'a> {
     }
 
     pub fn mem_regions(&self) -> Result<Vec<(u64, u64, u32)>> {
-        self.uc.mem_regions()
+        self.uc
+            .mem_regions()
             .map(|regions| {
-                regions.into_iter()
+                regions
+                    .into_iter()
                     .map(|r| (r.begin, r.end, r.perms))
                     .collect()
             })
@@ -356,9 +422,11 @@ impl<'a> Emulator<'a> {
         let trace_for_fetch = instruction_trace.clone();
 
         // 添加 code hook，在每条指令执行前记录 PC
-        self.uc.add_code_hook(0, u64::MAX, move |_uc, addr, _size| {
-            *last_pc_for_code.borrow_mut() = addr;
-        }).map_err(|e| anyhow!("Failed to add code hook for PC tracking: {:?}", e))?;
+        self.uc
+            .add_code_hook(0, u64::MAX, move |_uc, addr, _size| {
+                *last_pc_for_code.borrow_mut() = addr;
+            })
+            .map_err(|e| anyhow!("Failed to add code hook for PC tracking: {:?}", e))?;
 
         self.uc.add_mem_hook(HookType::MEM_FETCH_UNMAPPED, 0, u64::MAX, move |uc, _mem_type, addr, _size, _value| {
             // MEM_FETCH_UNMAPPED 时：
@@ -419,7 +487,11 @@ impl<'a> Emulator<'a> {
         Ok(())
     }
 
-    pub fn setup_mem_replay(&mut self, replay: Rc<RefCell<MemReplay>>, history: Rc<RefCell<MemAccessHistory>>) -> Result<()> {
+    pub fn setup_mem_replay(
+        &mut self,
+        replay: Rc<RefCell<MemReplay>>,
+        history: Rc<RefCell<MemAccessHistory>>,
+    ) -> Result<()> {
         let _ = self.setup_unmapped_write_handler();
         use unicorn_engine::unicorn_const::HookType;
 
@@ -444,83 +516,99 @@ impl<'a> Emulator<'a> {
         }).map_err(|e| anyhow!("Failed to add unmapped read hook: {:?}", e))?;
 
         // 处理已映射内存的读取
-        self.uc.add_mem_hook(HookType::MEM_READ, 0, u64::MAX, move |uc, _mem_type, addr, size, _value| {
-            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
-            let mut replay = replay_read.borrow_mut();
-            // println!("mem read: addr=0x{:x} - 0x{:x} (RW)", pc, addr);
+        self.uc
+            .add_mem_hook(
+                HookType::MEM_READ,
+                0,
+                u64::MAX,
+                move |uc, _mem_type, addr, size, _value| {
+                    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+                    let mut replay = replay_read.borrow_mut();
+                    // println!("mem read: addr=0x{:x} - 0x{:x} (RW)", pc, addr);
 
-            match replay.try_match(pc, addr, size as u32) {
-                Some(access) => {
-                    // 记录读取到历史
-                    history_read.borrow_mut().record_read(pc, addr, access.value, access.size);
+                    match replay.try_match(pc, addr, size as u32) {
+                        Some(access) => {
+                            // 记录读取到历史
+                            history_read.borrow_mut().record_read(
+                                pc,
+                                addr,
+                                access.value,
+                                access.size,
+                            );
 
-                    let bytes = match access.size {
-                        1 => (access.value as u8).to_le_bytes().to_vec(),
-                        2 => (access.value as u16).to_le_bytes().to_vec(),
-                        4 => (access.value as u32).to_le_bytes().to_vec(),
-                        8 => access.value.to_le_bytes().to_vec(),
-                        _ => {
-                            eprintln!("[FATAL] Invalid access size: {}", access.size);
-                            uc.emu_stop().ok();
-                            return false;
-                        }
-                    };
-                    let _ = uc.mem_write(addr, &bytes);
-                }
-                None => {
-                    if let Some(expected) = replay.peek() {
-                        // PC 匹配但地址不同 (SP/FP 差异导致), 用期望值继续
-                        if expected.inst_addr == pc {
-                            let access = replay.consume().unwrap();
                             let bytes = match access.size {
                                 1 => (access.value as u8).to_le_bytes().to_vec(),
                                 2 => (access.value as u16).to_le_bytes().to_vec(),
                                 4 => (access.value as u32).to_le_bytes().to_vec(),
                                 8 => access.value.to_le_bytes().to_vec(),
-                                _ => vec![0u8; size],
+                                _ => {
+                                    eprintln!("[FATAL] Invalid access size: {}", access.size);
+                                    uc.emu_stop().ok();
+                                    return false;
+                                }
                             };
                             let _ = uc.mem_write(addr, &bytes);
-                        } else {
-                            eprintln!("[FATAL] Trace mismatch at PC=0x{:x}", pc);
-                            eprintln!("  Expected: inst=0x{:x} addr=0x{:x} size={}",
-                                expected.inst_addr, expected.access_addr, expected.size);
-                            eprintln!("  Got:      inst=0x{:x} addr=0x{:x} size={}",
-                                pc, addr, size);
+                        }
+                        None => {
+                            if let Some(expected) = replay.peek() {
+                                eprintln!("[FATAL] Trace mismatch at PC=0x{:x}", pc);
+                                eprintln!(
+                                    "  Expected: inst=0x{:x} addr=0x{:x} size={}",
+                                    expected.inst_addr, expected.access_addr, expected.size
+                                );
+                                eprintln!(
+                                    "  Got:      inst=0x{:x} addr=0x{:x} size={}",
+                                    pc, addr, size
+                                );
+                            } else {
+                                eprintln!(
+                                    "[FATAL] Trace exhausted at PC=0x{:x} addr=0x{:x}",
+                                    pc, addr
+                                );
+                            }
                             uc.emu_stop().ok();
                             return false;
                         }
-                    } else {
-                        eprintln!("[FATAL] Trace exhausted at PC=0x{:x} addr=0x{:x}", pc, addr);
-                        uc.emu_stop().ok();
-                        return false;
                     }
-                }
-            }
-            true
-        }).map_err(|e| anyhow!("Failed to add replay hook: {:?}", e))?;
+                    true
+                },
+            )
+            .map_err(|e| anyhow!("Failed to add replay hook: {:?}", e))?;
         Ok(())
     }
 
     /// 安装内存写入追踪 hook，记录所有内存写入到历史
-    pub fn setup_mem_write_tracking(&mut self, history: Rc<RefCell<MemAccessHistory>>) -> Result<()> {
+    pub fn setup_mem_write_tracking(
+        &mut self,
+        history: Rc<RefCell<MemAccessHistory>>,
+    ) -> Result<()> {
         use unicorn_engine::unicorn_const::HookType;
 
-        self.uc.add_mem_hook(HookType::MEM_WRITE, 0, u64::MAX, move |uc, _mem_type, addr, size, value| {
-            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+        self.uc
+            .add_mem_hook(
+                HookType::MEM_WRITE,
+                0,
+                u64::MAX,
+                move |uc, _mem_type, addr, size, value| {
+                    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
 
-            // value 参数是 i64，根据 size 转换为正确的值
-            let actual_value = match size {
-                1 => (value as u8) as u64,
-                2 => (value as u16) as u64,
-                4 => (value as u32) as u64,
-                8 => value as u64,
-                _ => value as u64,
-            };
+                    // value 参数是 i64，根据 size 转换为正确的值
+                    let actual_value = match size {
+                        1 => (value as u8) as u64,
+                        2 => (value as u16) as u64,
+                        4 => (value as u32) as u64,
+                        8 => value as u64,
+                        _ => value as u64,
+                    };
 
-            // 记录写入到历史
-            history.borrow_mut().record_write(pc, addr, actual_value, size as u32);
-            true  // 允许写入继续
-        }).map_err(|e| anyhow!("Failed to add mem write tracking hook: {:?}", e))?;
+                    // 记录写入到历史
+                    history
+                        .borrow_mut()
+                        .record_write(pc, addr, actual_value, size as u32);
+                    true // 允许写入继续
+                },
+            )
+            .map_err(|e| anyhow!("Failed to add mem write tracking hook: {:?}", e))?;
 
         println!("[+] Memory write tracking hook installed");
         Ok(())
@@ -528,27 +616,32 @@ impl<'a> Emulator<'a> {
 
     /// 安装指令执行日志验证 hook
     /// 在每条指令执行时验证 PC 是否与日志匹配，不匹配时停止执行
-    pub fn setup_instruction_trace(&mut self, inst_trace: Rc<RefCell<InstructionReplay>>) -> Result<()> {
-        self.uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-            let mut trace = inst_trace.borrow_mut();
+    pub fn setup_instruction_trace(
+        &mut self,
+        inst_trace: Rc<RefCell<InstructionReplay>>,
+    ) -> Result<()> {
+        self.uc
+            .add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+                let mut trace = inst_trace.borrow_mut();
 
-            // 验证当前 PC 是否与日志匹配
-            match trace.verify_and_consume(addr) {
-                Ok(true) => {
-                    // 匹配成功，继续执行
+                // 验证当前 PC 是否与日志匹配
+                match trace.verify_and_consume(addr) {
+                    Ok(true) => {
+                        // 匹配成功，继续执行
+                    }
+                    Ok(false) => {
+                        // 日志已耗尽
+                        eprintln!("[FATAL] Instruction trace exhausted at PC=0x{:x}", addr);
+                        uc.emu_stop().ok();
+                    }
+                    Err(e) => {
+                        // 不匹配
+                        eprintln!("[FATAL] {}", e);
+                        uc.emu_stop().ok();
+                    }
                 }
-                Ok(false) => {
-                    // 日志已耗尽
-                    eprintln!("[FATAL] Instruction trace exhausted at PC=0x{:x}", addr);
-                    uc.emu_stop().ok();
-                }
-                Err(e) => {
-                    // 不匹配
-                    eprintln!("[FATAL] {}", e);
-                    uc.emu_stop().ok();
-                }
-            }
-        }).map_err(|e| anyhow!("Failed to add instruction trace hook: {:?}", e))?;
+            })
+            .map_err(|e| anyhow!("Failed to add instruction trace hook: {:?}", e))?;
 
         println!("[+] Instruction trace validation hook installed");
         Ok(())
