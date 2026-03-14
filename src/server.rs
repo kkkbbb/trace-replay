@@ -4,8 +4,8 @@ use clap::Parser;
 use prost::Message;
 use replay::{
     load_dynamic_exec_regions, load_trace_bundle_metadata, load_trace_context, proto::*,
-    Emulator, ExternalReturnsReplay, InstructionReplay, MemAccessHistory, MemReplay, Prot,
-    TraceBundleMetadata,
+    DynamicExecRegion, Emulator, ExternalReturnsReplay, InstructionReplay, MemAccessHistory,
+    MemReplay, Prot, TraceBundleMetadata,
 };
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -143,6 +143,7 @@ struct Server {
     ext_returns: Option<Rc<RefCell<ExternalReturnsReplay>>>,
     instruction_trace: Option<Rc<RefCell<InstructionReplay>>>,
     mem_history: Option<Rc<RefCell<MemAccessHistory>>>,
+    dynamic_regions: Vec<DynamicExecRegion>,
     // State tracking
     so_base: u64,
     so_loaded: bool,
@@ -162,6 +163,7 @@ impl Server {
             ext_returns: None,
             instruction_trace: None,
             mem_history: None,
+            dynamic_regions: Vec::new(),
             so_base: 0,
             so_loaded: false,
             trace_loaded: false,
@@ -342,6 +344,7 @@ impl Server {
                 run_to: None,
                 query_read_history: None,
                 query_write_history: None,
+                get_dynamic_regions: None,
             },
         }
     }
@@ -356,20 +359,20 @@ impl Server {
                 emu.load_so(&r.path, r.base_addr)?;
                 self.so_base = r.base_addr;
                 self.so_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::SetupStack => {
                 let r = req.setup_stack.ok_or_else(|| anyhow!("Missing setup_stack"))?;
                 let emu = self.ensure_emu()?;
                 emu.setup_stack(r.stack_base, r.stack_size)?;
                 self.stack_setup = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::Emulate => {
                 let r = req.emulate.ok_or_else(|| anyhow!("Missing emulate"))?;
                 let emu = self.ensure_emu()?;
                 emu.emulate(r.entry, r.end, r.timeout, r.count as usize)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::ReadReg => {
                 let r = req.read_reg.ok_or_else(|| anyhow!("Missing read_reg"))?;
@@ -389,6 +392,7 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::WriteReg => {
@@ -396,7 +400,7 @@ impl Server {
                 let emu = self.ensure_emu()?;
                 let reg = reg_from_id(r.reg_id)?;
                 emu.set_reg(reg, r.value)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::ReadMem => {
                 let r = req.read_mem.ok_or_else(|| anyhow!("Missing read_mem"))?;
@@ -416,19 +420,20 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::WriteMem => {
                 let r = req.write_mem.ok_or_else(|| anyhow!("Missing write_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.mem_write(r.addr, &r.data)?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::MapMem => {
                 let r = req.map_mem.ok_or_else(|| anyhow!("Missing map_mem"))?;
                 let emu = self.ensure_emu()?;
                 emu.map_memory(r.addr, r.size as usize, prot_from_u32(r.perm))?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::Step => {
                 let _r = req.step.ok_or_else(|| anyhow!("Missing step"))?;
@@ -448,6 +453,7 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::LoadTrace => {
@@ -491,7 +497,10 @@ impl Server {
                     );
                 }
 
-                let emu = self.ensure_emu()?;
+                self.dynamic_regions = dynamic_exec_regions;
+                self.ensure_emu()?;
+
+                let emu = self.emu.as_mut().unwrap();
                 if let Some(ctx) = trace_context {
                     restore_trace_context(emu, &ctx)?;
                     println!(
@@ -499,7 +508,7 @@ impl Server {
                         ctx.pc, ctx.sp, ctx.tpidr_el0
                     );
                 }
-                for region in dynamic_exec_regions {
+                for region in &self.dynamic_regions {
                     emu.map_memory(
                         region.start_addr,
                         (region.end_addr - region.start_addr) as usize,
@@ -526,7 +535,7 @@ impl Server {
                 self.trace_loaded = true;
                 self.ext_returns_loaded = true;
                 self.instruction_trace_loaded = true;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::MemMaps => {
                 let emu = self.ensure_emu()?;
@@ -555,6 +564,7 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::GetInfo => {
@@ -577,12 +587,13 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::EnableAutoMap => {
                 let emu = self.ensure_emu()?;
                 emu.setup_unmapped_write_handler()?;
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::LoadExternalReturns => {
                 Err(anyhow!("LoadExternalReturns is obsolete; use LoadTrace with trace_bundle.pb"))
@@ -595,7 +606,8 @@ impl Server {
                 self.replay = None;
                 self.ext_returns = None;
                 self.instruction_trace = None;
-                self.mem_history = None;  // 清除内存访问历史
+                self.mem_history = None;
+                self.dynamic_regions.clear();
                 self.so_base = 0;
                 self.so_loaded = false;
                 self.trace_loaded = false;
@@ -606,7 +618,7 @@ impl Server {
                 // Reapply startup configuration
                 self.apply_startup_config()?;
                 println!("[+] Server reset complete");
-                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None })
+                Ok(Response { success: true, error: String::new(), read_reg: None, read_mem: None, step: None, mem_maps: None, get_info: None, get_trace_position: None, get_upcoming_instructions: None, run_to: None, query_read_history: None, query_write_history: None, get_dynamic_regions: None })
             }
             Command::LoadInstructionTrace => {
                 Err(anyhow!("LoadInstructionTrace is obsolete; use LoadTrace with trace_bundle.pb"))
@@ -642,6 +654,7 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::GetUpcomingInstructions => {
@@ -669,6 +682,7 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::RunTo => {
@@ -714,6 +728,7 @@ impl Server {
                     }),
                     query_read_history: None,
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::QueryReadHistory => {
@@ -746,6 +761,7 @@ impl Server {
                     run_to: None,
                     query_read_history: Some(QueryReadHistoryResponse { records }),
                     query_write_history: None,
+                    get_dynamic_regions: None,
                 })
             }
             Command::QueryWriteHistory => {
@@ -778,6 +794,35 @@ impl Server {
                     run_to: None,
                     query_read_history: None,
                     query_write_history: Some(QueryWriteHistoryResponse { records }),
+                    get_dynamic_regions: None,
+                })
+            }
+            Command::GetDynamicRegions => {
+                let regions: Vec<DynamicExecRegionProto> = self.dynamic_regions.iter().map(|r| {
+                    DynamicExecRegionProto {
+                        start_addr: r.start_addr,
+                        end_addr: r.end_addr,
+                        perm: r.perm,
+                        path: r.path.clone(),
+                        data: r.data.clone(),
+                    }
+                }).collect();
+
+                println!("[+] GetDynamicRegions: {} regions", regions.len());
+                Ok(Response {
+                    success: true,
+                    error: String::new(),
+                    read_reg: None,
+                    read_mem: None,
+                    step: None,
+                    mem_maps: None,
+                    get_info: None,
+                    get_trace_position: None,
+                    get_upcoming_instructions: None,
+                    run_to: None,
+                    query_read_history: None,
+                    query_write_history: None,
+                    get_dynamic_regions: Some(GetDynamicRegionsResponse { regions }),
                 })
             }
         }

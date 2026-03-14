@@ -66,6 +66,8 @@ pub struct Request {
     pub query_read_history: Option<QueryReadHistoryRequest>,
     #[prost(message, optional, tag = "30")]
     pub query_write_history: Option<QueryWriteHistoryRequest>,
+    #[prost(message, optional, tag = "31")]
+    pub get_dynamic_regions: Option<GetDynamicRegionsRequest>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -94,6 +96,8 @@ pub struct Response {
     pub query_read_history: Option<QueryReadHistoryResponse>,
     #[prost(message, optional, tag = "19")]
     pub query_write_history: Option<QueryWriteHistoryResponse>,
+    #[prost(message, optional, tag = "20")]
+    pub get_dynamic_regions: Option<GetDynamicRegionsResponse>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -349,6 +353,32 @@ pub struct QueryWriteHistoryResponse {
     pub records: Vec<MemAccessRecordProto>,
 }
 
+/// 获取动态执行内存区域请求
+#[derive(Clone, PartialEq, Message)]
+pub struct GetDynamicRegionsRequest {}
+
+/// 动态执行内存区域
+#[derive(Clone, PartialEq, Message)]
+pub struct DynamicExecRegionProto {
+    #[prost(uint64, tag = "1")]
+    pub start_addr: u64,
+    #[prost(uint64, tag = "2")]
+    pub end_addr: u64,
+    #[prost(uint32, tag = "3")]
+    pub perm: u32,
+    #[prost(string, tag = "4")]
+    pub path: String,
+    #[prost(bytes = "vec", tag = "5")]
+    pub data: Vec<u8>,
+}
+
+/// 获取动态执行内存区域响应
+#[derive(Clone, PartialEq, Message)]
+pub struct GetDynamicRegionsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub regions: Vec<DynamicExecRegionProto>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(i32)]
 pub enum Command {
@@ -374,6 +404,7 @@ pub enum Command {
     RunTo = 18,
     QueryReadHistory = 19,
     QueryWriteHistory = 20,
+    GetDynamicRegions = 21,
 }
 
 impl Command {
@@ -400,6 +431,7 @@ impl Command {
             18 => Some(Command::RunTo),
             19 => Some(Command::QueryReadHistory),
             20 => Some(Command::QueryWriteHistory),
+            21 => Some(Command::GetDynamicRegions),
             _ => None,
         }
     }

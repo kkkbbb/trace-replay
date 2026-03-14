@@ -16,6 +16,82 @@ from .client import EmuClient, RegId
 from .highlight import highlight_ea, highlight_upcoming, highlight_history_ea, clear_history_highlight
 
 
+def sync_dynamic_regions_to_ida(client, log_func=None):
+    """Fetch dynamic exec regions from server and create IDA segments with their data."""
+    import idaapi
+    import ida_segment
+
+    def log(msg):
+        if log_func:
+            log_func(msg)
+        print(msg)
+
+    regions, err = client.get_dynamic_regions()
+    if err:
+        log(f"[-] Failed to get dynamic regions: {err}")
+        return
+    if not regions:
+        log("[*] No dynamic exec regions to sync")
+        return
+
+    for region in regions:
+        start = region['start_addr']
+        end = region['end_addr']
+        perm = region['perm']
+        path = region['path']
+        data = region['data']
+        size = end - start
+
+        seg_name = path if path else f"dyn_{start:X}"
+        # Use last component of path as segment name
+        if '/' in seg_name:
+            seg_name = seg_name.rsplit('/', 1)[-1]
+        # Truncate long names
+        if len(seg_name) > 30:
+            seg_name = seg_name[:27] + "..."
+
+        # Check if segment already exists at this address
+        existing = ida_segment.getseg(start)
+        if existing and ida_segment.get_segm_start(existing) == start:
+            log(f"[*] Segment already exists at 0x{start:X}, skipping")
+            continue
+
+        # Create the segment
+        seg = idaapi.segment_t()
+        seg.start_ea = start
+        seg.end_ea = end
+        seg.align = idaapi.saRelByte
+        seg.comb = idaapi.scPub
+        seg.bitness = 2  # 64-bit
+
+        # Set permissions
+        seg.perm = 0
+        if perm & 1:
+            seg.perm |= idaapi.SFL_READ if hasattr(idaapi, 'SFL_READ') else ida_segment.SFL_LOADER
+        if perm & 2:
+            seg.perm |= 0  # write flag handled below
+        if perm & 4:
+            seg.type = idaapi.SEG_CODE
+        else:
+            seg.type = idaapi.SEG_DATA
+
+        ok = idaapi.add_segm_ex(seg, seg_name, "CODE" if perm & 4 else "DATA", idaapi.ADDSEG_OR_DIE | idaapi.ADDSEG_NOSREG)
+        if not ok:
+            log(f"[-] Failed to create segment '{seg_name}' at 0x{start:X}-0x{end:X}")
+            continue
+
+        # Write data bytes into the segment
+        if data and len(data) > 0:
+            idaapi.put_bytes(start, data)
+
+        # If executable, mark as code
+        if perm & 4:
+            # Auto-analyze the region
+            idaapi.auto_mark_range(start, end, idaapi.AU_CODE)
+
+        log(f"[+] Created segment '{seg_name}': 0x{start:X}-0x{end:X} (size=0x{size:X}, perm={'R' if perm & 1 else '-'}{'W' if perm & 2 else '-'}{'X' if perm & 4 else '-'})")
+
+
 class MemHistoryDialog(QDialog):
     """Dialog to display memory access history for an address."""
 
@@ -392,6 +468,8 @@ class EmuSetupDialog(QDialog):
         success, msg = self.client.load_trace(path)
         if success:
             self.log(f"Loaded trace bundle: {path}")
+            # Sync dynamic exec regions to IDA segments
+            sync_dynamic_regions_to_ida(self.client, self.log)
             self.refresh_upcoming_highlights()
         else:
             QMessageBox.warning(self, "Error", f"Load failed: {msg}")

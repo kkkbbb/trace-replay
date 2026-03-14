@@ -32,6 +32,7 @@ class Command:
     RUN_TO = 18
     QUERY_READ_HISTORY = 19
     QUERY_WRITE_HISTORY = 20
+    GET_DYNAMIC_REGIONS = 21
 
 
 class RegId:
@@ -581,3 +582,53 @@ class EmuClient:
         if history_resp:
             return self._parse_mem_access_records(history_resp), None
         return [], None
+
+    def get_dynamic_regions(self):
+        """Get dynamic execution memory regions loaded from trace bundle.
+        Returns: (list of {start_addr, end_addr, perm, path, data}, error)
+        """
+        req = encode_int32(1, Command.GET_DYNAMIC_REGIONS) + encode_message(31, b'')
+
+        resp_data, err = self._send_request(req)
+        if err:
+            return None, err
+
+        fields = decode_message(resp_data)
+        success = fields.get(1, 0) == 1
+        error = fields.get(2, b'').decode('utf-8') if isinstance(fields.get(2), bytes) else ''
+
+        if not success:
+            return None, error
+
+        regions_resp = fields.get(20, b'')
+        if regions_resp:
+            return self._parse_dynamic_regions(regions_resp), None
+        return [], None
+
+    def _parse_dynamic_regions(self, data):
+        """Parse repeated DynamicExecRegionProto messages from GetDynamicRegionsResponse."""
+        regions = []
+        pos = 0
+        while pos < len(data):
+            key, pos = decode_varint(data, pos)
+            tag = key >> 3
+            wire_type = key & 0x7
+
+            if wire_type == 2:
+                length, pos = decode_varint(data, pos)
+                if tag == 1:
+                    region_data = data[pos:pos + length]
+                    region_fields = decode_message(region_data)
+                    regions.append({
+                        'start_addr': region_fields.get(1, 0),
+                        'end_addr': region_fields.get(2, 0),
+                        'perm': region_fields.get(3, 0),
+                        'path': region_fields.get(4, b'').decode('utf-8') if isinstance(region_fields.get(4), bytes) else region_fields.get(4, ''),
+                        'data': region_fields.get(5, b''),
+                    })
+                pos += length
+            elif wire_type == 0:
+                _, pos = decode_varint(data, pos)
+            else:
+                break
+        return regions
