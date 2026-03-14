@@ -42,7 +42,9 @@ fn reg_from_index(index: usize) -> Result<RegisterARM64> {
 }
 
 fn q_reg_from_index(index: usize) -> Result<RegisterARM64> {
-    Ok(unsafe { std::mem::transmute::<u32, RegisterARM64>(index as u32 + RegisterARM64::Q0 as u32) })
+    Ok(unsafe {
+        std::mem::transmute::<u32, RegisterARM64>(index as u32 + RegisterARM64::Q0 as u32)
+    })
 }
 
 fn resolve_module_path(trace_path: &str, meta: &TraceBundleMetadata) -> Result<String> {
@@ -51,9 +53,12 @@ fn resolve_module_path(trace_path: &str, meta: &TraceBundleMetadata) -> Result<S
         return Ok(candidate.to_string_lossy().into_owned());
     }
 
-    let module_name = Path::new(&meta.module_path)
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid module_path in trace metadata: {}", meta.module_path))?;
+    let module_name = Path::new(&meta.module_path).file_name().ok_or_else(|| {
+        anyhow!(
+            "invalid module_path in trace metadata: {}",
+            meta.module_path
+        )
+    })?;
     let sibling = Path::new(trace_path)
         .parent()
         .ok_or_else(|| anyhow!("trace path has no parent: {}", trace_path))?
@@ -72,17 +77,18 @@ fn resolve_module_path(trace_path: &str, meta: &TraceBundleMetadata) -> Result<S
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let first = args.next().ok_or_else(|| anyhow!(
-        "usage: replay-smoke <trace> | replay-smoke <so> <trace> <base_hex>"
-    ))?;
+    let first = args.next().ok_or_else(|| {
+        anyhow!("usage: replay-smoke <trace> | replay-smoke <so> <trace> <base_hex>")
+    })?;
     let second = args.next();
     let third = args.next();
 
     let (so_path, trace_path, base) = match (second, third) {
         (None, None) => {
             let trace_path = first;
-            let meta = load_trace_bundle_metadata(&trace_path)?
-                .ok_or_else(|| anyhow!("trace bundle metadata missing; use replay-smoke <so> <trace> <base_hex>"))?;
+            let meta = load_trace_bundle_metadata(&trace_path)?.ok_or_else(|| {
+                anyhow!("trace bundle metadata missing; use replay-smoke <so> <trace> <base_hex>")
+            })?;
             let so_path = resolve_module_path(&trace_path, &meta)?;
             (so_path, trace_path, meta.module_base)
         }
@@ -96,14 +102,25 @@ fn main() -> Result<()> {
 
     let dynamic_regions = load_dynamic_exec_regions(&trace_path)?;
     let mut counter = InstructionReplay::from_file(&trace_path)?;
-    let entry = counter.peek()?.ok_or_else(|| anyhow!("instruction trace is empty"))?;
+    let entry = counter
+        .peek()?
+        .ok_or_else(|| anyhow!("instruction trace is empty"))?;
     let mut instruction_count = 0usize;
     let mut dynamic_inst_count = 0usize;
     while let Some(addr) = counter.consume()? {
         instruction_count += 1;
-        let in_dyn = dynamic_regions.iter().any(|r| addr >= r.start_addr && addr < r.end_addr);
-        if in_dyn { dynamic_inst_count += 1; }
-        println!("  trace[{}]: {:#x}{}", instruction_count, addr, if in_dyn { " <== DYNAMIC" } else { "" });
+        let in_dyn = dynamic_regions
+            .iter()
+            .any(|r| addr >= r.start_addr && addr < r.end_addr);
+        if in_dyn {
+            dynamic_inst_count += 1;
+        }
+        println!(
+            "  trace[{}]: {:#x}{}",
+            instruction_count,
+            addr,
+            if in_dyn { " <== DYNAMIC" } else { "" }
+        );
     }
 
     println!(
@@ -120,20 +137,14 @@ fn main() -> Result<()> {
     let mut emu = Emulator::new_arm64()?;
     emu.load_so(&so_path, base)?;
     if let Some(ctx) = trace_context {
-        // QBDI 虚拟栈 SP 可能很小，不适合直接用作 Unicorn 栈
-        let stack_base = if ctx.sp < 0x200000 {
-            0x7000_0000_0000u64
-        } else {
-            ((ctx.sp + 0x1000) + 0xfff) & !0xfff
-        };
+        let sp = normalize_tbi_addr(ctx.sp);
+        let stack_base = ((sp + 0x1000) + 0xfff) & !0xfff;
         emu.setup_stack(stack_base, 0x200000)?;
         for (idx, value) in ctx.x.iter().copied().enumerate().take(31) {
             let value = if idx == 29 { normalize_tbi_addr(value) } else { value };
             emu.set_reg(reg_from_index(idx)?, value)?;
         }
-        if ctx.sp >= 0x200000 {
-            emu.set_reg(RegisterARM64::SP, normalize_tbi_addr(ctx.sp))?;
-        }
+        emu.set_reg(RegisterARM64::SP, sp)?;
         emu.set_reg(RegisterARM64::PC, ctx.pc)?;
         emu.set_reg(RegisterARM64::NZCV, ctx.nzcv)?;
         emu.set_reg(RegisterARM64::TPIDR_EL0, normalize_tbi_addr(ctx.tpidr_el0))?;
@@ -144,7 +155,8 @@ fn main() -> Result<()> {
             let mut bytes = [0u8; 16];
             bytes[..8].copy_from_slice(&ctx.q[i * 2].to_le_bytes());
             bytes[8..].copy_from_slice(&ctx.q[i * 2 + 1].to_le_bytes());
-            emu.inner_mut().reg_write_long(q_reg_from_index(i)?, &bytes)?;
+            emu.inner_mut()
+                .reg_write_long(q_reg_from_index(i)?, &bytes)?;
         }
         emu.set_reg(RegisterARM64::FPCR, ctx.fpcr)?;
         emu.set_reg(RegisterARM64::FPSR, ctx.fpsr)?;
@@ -187,6 +199,9 @@ fn main() -> Result<()> {
 
     let final_pc = emu.get_reg(RegisterARM64::PC)?;
     let x0 = emu.get_reg(RegisterARM64::X0)?;
-    println!("[+] replay-smoke complete: final_pc=0x{:x} x0=0x{:x}", final_pc, x0);
+    println!(
+        "[+] replay-smoke complete: final_pc=0x{:x} x0=0x{:x}",
+        final_pc, x0
+    );
     Ok(())
 }
