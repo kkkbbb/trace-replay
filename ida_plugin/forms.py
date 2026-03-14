@@ -118,18 +118,20 @@ class EmuRegForm(idaapi.PluginForm):
         layout.addWidget(self.reg_table)
 
     def on_event(self, event, data=None):
-        if event in ('step', 'regs_changed', 'connected', 'run_to'):
-            self.refresh_regs()
-            if event == 'run_to' and data:
-                self.step_count += data.get('steps_executed', 0)
-                self.step_label.setText(str(self.step_count))
-                # Sync any new memory regions created during run_to
-                sync_server_regions_to_ida(self.client)
-        elif event == 'reset':
-            self.step_count = 0
-            self.step_label.setText("0")
-            self.prev_regs = {}
-            self.refresh_regs()
+        try:
+            if event in ('step', 'regs_changed', 'connected', 'run_to'):
+                self.refresh_regs()
+                if event == 'run_to' and data:
+                    self.step_count += data.get('steps_executed', 0)
+                    self.step_label.setText(str(self.step_count))
+                    sync_server_regions_to_ida(self.client)
+            elif event == 'reset':
+                self.step_count = 0
+                self.step_label.setText("0")
+                self.prev_regs = {}
+                self.refresh_regs()
+        except Exception as e:
+            print(f"[-] on_event({event}) exception: {e}")
 
     def on_goto_pc(self):
         """Jump to current PC position in IDA view."""
@@ -168,16 +170,19 @@ class EmuRegForm(idaapi.PluginForm):
         if not self.client.connected:
             return
 
-        success, result = self.client.step()
-        if success:
-            self.step_count += 1
-            self.step_label.setText(str(self.step_count))
-            ida_ea = self.client.server_to_ida(result)
-            highlight_ea(ida_ea)
-            self.refresh_regs()
-            self.refresh_upcoming_highlights()
-        else:
-            print(f"[-] Step failed: {result}")
+        try:
+            success, result = self.client.step()
+            if success:
+                self.step_count += 1
+                self.step_label.setText(str(self.step_count))
+                ida_ea = self.client.server_to_ida(result)
+                highlight_ea(ida_ea)
+                self.refresh_regs()
+                self.refresh_upcoming_highlights()
+            else:
+                print(f"[-] Step failed: {result}")
+        except Exception as e:
+            print(f"[-] Step exception: {e}")
 
     def refresh_upcoming_highlights(self):
         """Refresh upcoming instruction highlights."""
@@ -192,24 +197,26 @@ class EmuRegForm(idaapi.PluginForm):
         if not self.client.connected:
             return
 
-        n = self.step_n_input.value()
-        for _ in range(n):
-            success, result = self.client.step()
-            if not success:
-                print(f"[-] Step failed: {result}")
-                break
-            self.step_count += 1
+        try:
+            n = self.step_n_input.value()
+            for _ in range(n):
+                success, result = self.client.step()
+                if not success:
+                    print(f"[-] Step failed: {result}")
+                    break
+                self.step_count += 1
 
-        self.step_label.setText(str(self.step_count))
+            self.step_label.setText(str(self.step_count))
 
-        pc, err = self.client.read_reg(RegId.PC)
-        if not err and pc:
-            highlight_ea(self.client.server_to_ida(pc))
+            pc, err = self.client.read_reg(RegId.PC)
+            if not err and pc:
+                highlight_ea(self.client.server_to_ida(pc))
 
-        self.refresh_regs()
-        self.refresh_upcoming_highlights()
-        # Sync regions that may have been auto-mapped during stepping
-        sync_server_regions_to_ida(self.client)
+            self.refresh_regs()
+            self.refresh_upcoming_highlights()
+            sync_server_regions_to_ida(self.client)
+        except Exception as e:
+            print(f"[-] Step N exception: {e}")
 
     def refresh_regs(self):
         if not self.client.connected:

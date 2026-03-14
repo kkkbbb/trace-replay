@@ -15,39 +15,29 @@ parent_dir = os.path.dirname(plugin_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-# Now import from package
-from ida_plugin.client import EmuClient
-from ida_plugin.highlight import clear_all_highlights
-from ida_plugin.dialogs import EmuSetupDialog
-from ida_plugin.forms import open_emu_views, close_emu_views, EmuRegForm
-from ida_plugin.actions import register_actions, unregister_actions
+# Reload all modules to pick up code changes without restarting IDA
+import importlib
+import ida_plugin.proto
+import ida_plugin.client
+import ida_plugin.highlight
+import ida_plugin.dialogs
+import ida_plugin.forms
+import ida_plugin.actions
+import ida_plugin.emu_client
+for mod in [
+    ida_plugin.proto, ida_plugin.client, ida_plugin.highlight,
+    ida_plugin.dialogs, ida_plugin.forms, ida_plugin.actions,
+    ida_plugin.emu_client,
+]:
+    importlib.reload(mod)
 
+# Use emu_client's setup (single source of truth)
+from ida_plugin.emu_client import cleanup_emu, register_actions, EmuSetupDialog, open_emu_views, EmuRegForm
 
-def cleanup_emu():
-    """Clean up all emulator resources."""
-    print("[*] Cleaning up emulator resources...")
-
-    client = EmuClient.instance()
-    if client.connected:
-        client.disconnect()
-        print("[*] Disconnected from server")
-
-    EmuClient._instance = None
-    close_emu_views()
-    print("[*] Closed emulator views")
-
-    clear_all_highlights()
-    print("[*] Cleared highlights")
-
-    print("[+] Emulator cleanup complete")
-
-
-# Set callbacks
 EmuSetupDialog.open_views_callback = open_emu_views
 EmuSetupDialog.cleanup_callback = cleanup_emu
 EmuRegForm.cleanup_callback = cleanup_emu
 
-# Register actions and show dialog
 register_actions()
 dialog = EmuSetupDialog()
 dialog.exec()

@@ -16,6 +16,45 @@ from .client import EmuClient, RegId
 from .highlight import highlight_ea, highlight_upcoming, highlight_history_ea, clear_history_highlight
 
 
+def cleanup_ida_segments():
+    """Remove segments created by sync and rebase IDA back to original base."""
+    import idaapi
+    import ida_segment
+    import idc
+
+    print("[*] cleanup_ida_segments: starting...")
+
+    # 1. Delete all emu_* segments (created by sync_server_regions_to_ida)
+    segs_to_delete = []
+    n = ida_segment.get_segm_qty()
+    print(f"[*] Total segments: {n}")
+    for i in range(n):
+        seg = ida_segment.getnseg(i)
+        if seg:
+            name = idc.get_segm_name(seg.start_ea)
+            if name and name.startswith("emu_"):
+                segs_to_delete.append(seg.start_ea)
+                print(f"[*] Will delete: '{name}' at 0x{seg.start_ea:X}")
+
+    for ea in segs_to_delete:
+        ok = idaapi.del_segm(ea, idaapi.SEGMOD_KILL)
+        print(f"[*] del_segm(0x{ea:X}) -> {ok}")
+
+    # 2. Rebase back to 0
+    current_base = idaapi.get_imagebase()
+    print(f"[*] Current image base: 0x{current_base:X}")
+    if current_base != 0:
+        delta = -current_base
+        print(f"[*] Rebasing IDA back: 0x{current_base:X} -> 0x0 (delta=-0x{current_base:X})")
+        result = idaapi.rebase_program(delta, idaapi.MSF_FIXONCE)
+        if result == 0:
+            print("[+] Rebase back to 0x0 OK")
+        else:
+            print(f"[-] Rebase back failed (code {result})")
+
+    print(f"[+] cleanup_ida_segments done: removed {len(segs_to_delete)} segment(s)")
+
+
 def rebase_ida_to(so_base, log_func=None):
     """Rebase IDA database so that addresses match the server's absolute addresses."""
     import idaapi

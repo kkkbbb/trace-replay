@@ -42,6 +42,15 @@ def cleanup_emu():
     clear_all_highlights()
     print("[*] Cleared highlights")
 
+    # Remove emu segments and rebase back
+    try:
+        from .dialogs import cleanup_ida_segments
+        cleanup_ida_segments()
+    except Exception as e:
+        import traceback
+        print(f"[-] Cleanup segments error: {e}")
+        traceback.print_exc()
+
     print("[+] Emulator cleanup complete")
 
 
